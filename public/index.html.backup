@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Spark: dating for students</title>
+<style>
+:root{--ink:#0E0B1F;--panel:#1A1536;--line:#322A63;--vio:#7B2FFF;--pink:#FF2E93;--lime:#C6FF3D;--txt:#F4F1FF;--mut:#A79FD6}
+*{box-sizing:border-box}body{margin:0;background:var(--ink);color:var(--txt);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;min-height:100vh}
+h1,h2{margin:0;line-height:1;letter-spacing:-.04em;font-weight:900}
+.wrap{max-width:1000px;margin:0 auto;padding:20px}
+.logo{font-weight:900;font-size:1.5rem;letter-spacing:-.04em}.logo i{color:var(--pink);font-style:normal}
+.hero{display:grid;grid-template-columns:1.1fr .9fr;gap:40px;align-items:center;padding:40px 0}
+.hero h1{font-size:clamp(2.8rem,8vw,5.6rem)}.hero h1 span{color:var(--lime)}
+.hero p{color:var(--mut);font-size:1.2rem;max-width:30ch}
+.stage{position:relative;height:420px}
+.fake{position:absolute;width:250px;border-radius:24px;padding:14px;background:var(--panel);border:2px solid var(--line)}
+.fake .ph{height:200px;border-radius:16px;background:linear-gradient(160deg,var(--vio),var(--pink))}
+.fake b{display:block;margin-top:10px;font-size:1.2rem}.fake small{color:var(--mut)}
+.f1{left:0;top:30px;transform:rotate(-7deg)}.f2{right:0;top:80px;transform:rotate(6deg);border-color:var(--pink);box-shadow:0 0 40px #FF2E9355}
+.f2 .ph{background:linear-gradient(160deg,var(--lime),var(--vio))}
+.pill{display:inline-block;margin-top:8px;padding:3px 12px;border-radius:99px;background:var(--pink);font-weight:700;font-size:.85rem}
+@media(prefers-reduced-motion:no-preference){.f2{animation:fl 4s ease-in-out infinite}@keyframes fl{50%{transform:rotate(3deg) translateY(-12px)}}}
+.card{background:var(--panel);border:2px solid var(--line);border-radius:22px;padding:22px;margin:14px 0}
+label{display:block;font-size:.9rem;color:var(--mut);margin-top:10px}
+input,select,textarea{width:100%;padding:12px 14px;margin-top:4px;border-radius:12px;border:2px solid var(--line);background:var(--ink);color:var(--txt);font:inherit}
+input:focus,select:focus,textarea:focus,button:focus-visible{outline:3px solid var(--lime);outline-offset:2px}
+button{font:inherit;font-weight:800;cursor:pointer;border:0;border-radius:14px;padding:13px 22px;background:var(--pink);color:#fff;box-shadow:0 0 24px #FF2E9366}
+button:hover{filter:brightness(1.1)}
+button.ghost{background:transparent;color:var(--txt);border:2px solid var(--line);box-shadow:none}
+button.go{background:var(--lime);color:var(--ink);box-shadow:0 0 24px #C6FF3D55}
+.row{display:flex;gap:10px;align-items:center}.sp{justify-content:space-between}
+.err{color:#FF7A9C;min-height:1.4em;margin:8px 0 0}.ok{color:var(--lime)}
+.top{display:flex;justify-content:space-between;align-items:center;padding:6px 0 14px}
+.tabs{display:flex;gap:6px}.tabs button{background:transparent;color:var(--mut);box-shadow:none;padding:9px 16px}.tabs .on{background:var(--panel);color:var(--lime)}
+.app{max-width:480px;margin:0 auto}
+.big{height:300px;border-radius:18px;background:linear-gradient(160deg,var(--vio),var(--pink));display:grid;place-items:center;font-size:6rem;font-weight:900;margin-bottom:14px}
+.muted{color:var(--mut)}.name{font-size:1.8rem;font-weight:900;letter-spacing:-.03em}
+.acts{display:flex;justify-content:center;gap:18px;margin-top:16px}.acts button{width:76px;height:76px;border-radius:50%;padding:0;font-size:1.8rem}
+.msgs{height:50vh;overflow:auto;display:flex;flex-direction:column;gap:6px;margin-bottom:10px}
+.b{max-width:80%;padding:9px 14px;border-radius:18px;background:var(--ink);overflow-wrap:anywhere}.b.me{align-self:flex-end;background:var(--vio)}
+.item{cursor:pointer;display:flex;gap:12px;align-items:center}.dot{width:46px;height:46px;border-radius:50%;background:linear-gradient(160deg,var(--vio),var(--pink));display:grid;place-items:center;font-weight:900}
+.hide{display:none}
+@media(max-width:760px){.hero{grid-template-columns:1fr;padding-top:10px}.stage{display:none}}
+</style></head><body><div class="wrap" id="root"></div>
+<script>
+const $=s=>document.querySelector(s),root=$('#root');
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function api(p,m='GET',b){const r=await fetch('/api/'+p,{method:m,headers:{'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});
+  const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||'Something went wrong');return j}
+let me,queue=[],poll;
+
+function landing(mode='signup'){
+  clearInterval(poll);const su=mode==='signup';
+  root.innerHTML=`<div class="top"><span class="logo">spark<i>.</i></span></div>
+  <div class="hero"><div><h1>Your campus.<br><span>Your person.</span></h1><p>Students only. Swipe, match, and say hi before the lecture starts.</p>
+   <div class="card"><h2 style="font-size:1.5rem">${su?'Join Spark':'Welcome back'}</h2>
+   ${su?'<label>First name</label><input id="n" maxlength="40"><label>Birthday (18+ only)</label><input id="d" type="date">':''}
+   <label>School email</label><input id="e" type="email" autocomplete="email">
+   <label>Password</label><input id="p" type="password" autocomplete="${su?'new':'current'}-password">
+   <p class="err" id="m"></p><div class="row sp"><button class="go" id="go">${su?'Start sparking':'Log in'}</button>
+   <button class="ghost" id="sw">${su?'I have an account':'Create account'}</button></div></div></div>
+   <div class="stage" aria-hidden="true"><div class="fake f1"><div class="ph"></div><b>Maya, 20</b><small>Biology · loves night runs</small></div>
+   <div class="fake f2"><div class="ph"></div><b>Jordan, 22</b><small>Design · coffee snob</small><br><span class="pill">It's a match</span></div></div></div>`;
+  $('#sw').onclick=()=>landing(su?'login':'signup');
+  $('#go').onclick=async()=>{try{
+    await api(su?'signup':'login','POST',su?{name:$('#n').value,dob:$('#d').value,email:$('#e').value,password:$('#p').value}:{email:$('#e').value,password:$('#p').value});
+    boot()}catch(e){$('#m').textContent=e.message}};
+}
+
+function shell(active){
+  root.innerHTML=`<div class="app"><div class="top"><span class="logo">spark<i>.</i></span>
+  <div class="tabs">${[['discover','Discover'],['matches','Matches'],['profile','Me']].map(([k,l])=>`<button class="${k==active?'on':''}" data-k="${k}">${l}</button>`).join('')}</div></div><div id="v"></div></div>`;
+  root.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>go(b.dataset.k));
+}
+function go(k){clearInterval(poll);shell(k);({discover,matches,profile})[k]()}
+
+async function discover(){
+  const v=$('#v');
+  if(!me.gender){v.innerHTML='<div class="card"><h2>Finish your profile</h2><p class="muted">Tell us who you are and who you want to meet.</p><button onclick="go(\'profile\')">Set up profile</button></div>';return}
+  if(!queue.length)queue=await api('discover');
+  const u=queue[0];
+  if(!u){v.innerHTML='<div class="card"><h2>You’re all caught up</h2><p class="muted">New people join every day. Check back soon.</p></div>';return}
+  v.innerHTML=`<div class="card"><div class="big">${esc(u.name[0].toUpperCase())}</div><div class="name">${esc(u.name)}, ${u.age}</div>
+  <p class="muted">${esc(u.course)||'Student'}</p><p>${esc(u.bio)||'<i class="muted">No bio yet</i>'}</p>
+  <div class="acts"><button class="ghost" id="no" aria-label="Pass">✕</button><button id="yes" aria-label="Like">♥</button></div>
+  <p style="text-align:center"><button class="ghost" id="rp" style="padding:6px 14px;font-weight:500">Report</button></p></div>`;
+  const act=async like=>{const r=await api('swipe','POST',{to:u.id,like});queue.shift();if(r.match)alert(`It’s a match with ${u.name}! Say hi in Matches.`);discover()};
+  $('#no').onclick=()=>act(false);$('#yes').onclick=()=>act(true);
+  $('#rp').onclick=async()=>{const reason=prompt('What’s the problem?');if(reason===null)return;await api('block','POST',{target:u.id,reason});queue.shift();discover()};
+}
+
+async function matches(){
+  const list=await api('matches'),v=$('#v');
+  v.innerHTML=list.length?list.map(u=>`<div class="card item" data-id="${u.id}"><div class="dot">${esc(u.name[0].toUpperCase())}</div>
+   <div><b>${esc(u.name)}, ${u.age}</b><br><span class="muted">${esc(u.course)}</span></div></div>`).join('')
+   :'<div class="card"><h2>No matches yet</h2><p class="muted">Like someone in Discover. When they like you back, they show up here.</p></div>';
+  v.querySelectorAll('.item').forEach(el=>el.onclick=()=>chat(list.find(u=>u.id==el.dataset.id)));
+}
+
+async function chat(u){
+  $('#v').innerHTML=`<div class="row sp"><button class="ghost" id="bk">Back</button><b>${esc(u.name)}</b><button class="ghost" id="bl">Block</button></div>
+  <div class="card"><div class="msgs" id="ms"></div><div class="row"><input id="t" maxlength="1000" placeholder="Say hi"><button id="s">Send</button></div></div>`;
+  const load=async()=>{try{const m=await api('messages/'+u.id),box=$('#ms');if(!box)return;
+    const end=box.scrollTop+box.clientHeight>=box.scrollHeight-40;
+    box.innerHTML=m.map(x=>`<div class="b ${x.from_id==me.id?'me':''}">${esc(x.body)}</div>`).join('');if(end)box.scrollTop=box.scrollHeight}catch{}};
+  await load();$('#ms').scrollTop=1e9;poll=setInterval(load,3000);
+  const send=async()=>{const t=$('#t').value.trim();if(!t)return;$('#t').value='';try{await api('messages/'+u.id,'POST',{body:t});load()}catch(e){alert(e.message)}};
+  $('#s').onclick=send;$('#t').onkeydown=e=>{if(e.key==='Enter')send()};
+  $('#bk').onclick=()=>go('matches');
+  $('#bl').onclick=async()=>{if(confirm(`Block ${u.name}? You won’t see each other again.`)){await api('block','POST',{target:u.id});go('matches')}};
+}
+
+function profile(){
+  const o=(v,l,c)=>`<option value="${v}" ${c==v?'selected':''}>${l}</option>`;
+  $('#v').innerHTML=`<div class="card"><h2 style="font-size:1.6rem">Your profile</h2>
+  <label>Name</label><input id="n" value="${esc(me.name)}" maxlength="40">
+  <label>I am</label><select id="g">${o('','Choose…',me.gender)}${o('man','A man',me.gender)}${o('woman','A woman',me.gender)}${o('nonbinary','Non-binary',me.gender)}</select>
+  <label>I want to meet</label><select id="l">${o('any','Anyone',me.looking_for)}${o('man','Men',me.looking_for)}${o('woman','Women',me.looking_for)}${o('nonbinary','Non-binary people',me.looking_for)}</select>
+  <label>Course</label><input id="c" value="${esc(me.course)}" maxlength="80">
+  <label>Bio</label><textarea id="b" rows="3" maxlength="300">${esc(me.bio)}</textarea>
+  <p class="err ok" id="m"></p><div class="row sp"><button class="go" id="sv">Save</button><button class="ghost" id="lo">Log out</button></div></div>`;
+  $('#sv').onclick=async()=>{try{await api('me','PUT',{name:$('#n').value,gender:$('#g').value,looking_for:$('#l').value,course:$('#c').value,bio:$('#b').value});
+    me=await api('me');queue=[];$('#m').textContent='Saved'}catch(e){$('#m').className='err';$('#m').textContent=e.message}};
+  $('#lo').onclick=async()=>{await api('logout','POST');me=null;queue=[];landing('login')};
+}
+
+async function boot(){try{me=await api('me');go(me.gender?'discover':'profile')}catch{landing()}}
+boot();
+</script></body></html>
