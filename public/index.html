@@ -30,7 +30,7 @@ button.go{background:var(--lime);color:var(--ink);box-shadow:0 0 24px #C6FF3D55}
 .row{display:flex;gap:10px;align-items:center}.sp{justify-content:space-between}
 .err{color:#FF7A9C;min-height:1.4em;margin:8px 0 0}.ok{color:var(--lime)}
 .top{display:flex;justify-content:space-between;align-items:center;padding:6px 0 14px}
-.tabs{display:flex;gap:6px}.tabs button{background:transparent;color:var(--mut);box-shadow:none;padding:9px 16px}.tabs .on{background:var(--panel);color:var(--lime)}
+.tabs{display:flex;gap:6px}.tabs button{background:transparent;color:var(--mut);box-shadow:none;padding:9px 12px}.when{margin-left:auto;font-size:.8rem;color:var(--mut);white-space:nowrap}.prev{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px}.tabs .on{background:var(--panel);color:var(--lime)}
 .app{max-width:480px;margin:0 auto}
 .big{height:300px;border-radius:18px;background:linear-gradient(160deg,var(--vio),var(--pink));display:grid;place-items:center;font-size:6rem;font-weight:900;margin-bottom:14px}
 .muted{color:var(--mut)}.name{font-size:1.8rem;font-weight:900;letter-spacing:-.03em}
@@ -68,10 +68,10 @@ function landing(mode='signup'){
 
 function shell(active){
   root.innerHTML=`<div class="app"><div class="top"><span class="logo">spark<i>.</i></span>
-  <div class="tabs">${[['discover','Discover'],['matches','Matches'],['profile','Me']].map(([k,l])=>`<button class="${k==active?'on':''}" data-k="${k}">${l}</button>`).join('')}</div></div><div id="v"></div></div>`;
+  <div class="tabs">${[['discover','Discover'],['matches','Matches'],['chats','Chats'],['profile','Me']].map(([k,l])=>`<button class="${k==active?'on':''}" data-k="${k}">${l}</button>`).join('')}</div></div><div id="v"></div></div>`;
   root.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>go(b.dataset.k));
 }
-function go(k){clearInterval(poll);shell(k);({discover,matches,profile})[k]()}
+function go(k){clearInterval(poll);shell(k);({discover,matches,chats,profile})[k]()}
 
 async function discover(){
   const v=$('#v');
@@ -96,7 +96,19 @@ async function matches(){
   v.querySelectorAll('.item').forEach(el=>el.onclick=()=>chat(list.find(u=>u.id==el.dataset.id)));
 }
 
-async function chat(u){
+function when(t){const d=new Date(t),n=new Date();
+  return d.toDateString()===n.toDateString()?d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}):d.toLocaleDateString([],{month:'short',day:'numeric'})}
+
+async function chats(){
+  const list=await api('chats'),v=$('#v');
+  v.innerHTML=list.length?list.map(u=>`<div class="card item" data-id="${u.id}"><div class="dot">${esc(u.name[0].toUpperCase())}</div>
+   <div style="min-width:0"><b>${esc(u.name)}</b><br><span class="muted prev">${u.last?(u.mine?'You: ':'')+esc(u.last):'New match. Say hi!'}</span></div>
+   <span class="when">${u.created?when(u.created):''}</span></div>`).join('')
+   :'<div class="card"><h2>No chats yet</h2><p class="muted">Match with someone and your conversations will show up here.</p></div>';
+  v.querySelectorAll('.item').forEach(el=>el.onclick=()=>chat(list.find(u=>u.id==el.dataset.id),'chats'));
+}
+
+async function chat(u,from='matches'){
   $('#v').innerHTML=`<div class="row sp"><button class="ghost" id="bk">Back</button><b>${esc(u.name)}</b><button class="ghost" id="bl">Block</button></div>
   <div class="card"><div class="msgs" id="ms"></div><div class="row"><input id="t" maxlength="1000" placeholder="Say hi"><button id="s">Send</button></div></div>`;
   const load=async()=>{try{const m=await api('messages/'+u.id),box=$('#ms');if(!box)return;
@@ -105,8 +117,8 @@ async function chat(u){
   await load();$('#ms').scrollTop=1e9;poll=setInterval(load,3000);
   const send=async()=>{const t=$('#t').value.trim();if(!t)return;$('#t').value='';try{await api('messages/'+u.id,'POST',{body:t});load()}catch(e){alert(e.message)}};
   $('#s').onclick=send;$('#t').onkeydown=e=>{if(e.key==='Enter')send()};
-  $('#bk').onclick=()=>go('matches');
-  $('#bl').onclick=async()=>{if(confirm(`Block ${u.name}? You won’t see each other again.`)){await api('block','POST',{target:u.id});go('matches')}};
+  $('#bk').onclick=()=>go(from);
+  $('#bl').onclick=async()=>{if(confirm(`Block ${u.name}? You won’t see each other again.`)){await api('block','POST',{target:u.id});go(from)}};
 }
 
 function profile(){

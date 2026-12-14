@@ -102,6 +102,15 @@ app.get('/api/matches', auth, wrap(async (req, res) => {
     AND NOT ${BLOCKED.replace(/\$2/g, 'u.id')} ORDER BY u.name`, [req.user.id]));
 }));
 
+app.get('/api/chats', auth, wrap(async (req, res) => {
+  res.json(await q(`SELECT u.id, u.name, m.body AS last, m.created, (m.from_id=$1) AS mine
+    FROM swipes a JOIN swipes b ON a.from_id=b.to_id AND a.to_id=b.from_id JOIN users u ON u.id=a.to_id
+    LEFT JOIN LATERAL (SELECT body, created, from_id FROM messages
+      WHERE (from_id=$1 AND to_id=u.id) OR (from_id=u.id AND to_id=$1) ORDER BY id DESC LIMIT 1) m ON true
+    WHERE a.from_id=$1 AND a.liked AND b.liked AND NOT ${BLOCKED.replace(/\$2/g, 'u.id')}
+    ORDER BY m.created DESC NULLS LAST, u.name`, [req.user.id]));
+}));
+
 const canChat = async (me, o) => o && (await q(`SELECT ${MATCH} AND NOT ${BLOCKED} AS ok`, [me, o]))[0].ok;
 
 app.get('/api/messages/:id', auth, wrap(async (req, res) => {
