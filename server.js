@@ -19,12 +19,20 @@ CREATE TABLE IF NOT EXISTS users(
   course TEXT NOT NULL DEFAULT '', bio TEXT NOT NULL DEFAULT '', created TIMESTAMPTZ DEFAULT now());
 CREATE TABLE IF NOT EXISTS swipes(from_id INT, to_id INT, liked BOOLEAN, PRIMARY KEY(from_id, to_id));
 CREATE TABLE IF NOT EXISTS messages(id SERIAL PRIMARY KEY, from_id INT, to_id INT, body TEXT, created TIMESTAMPTZ DEFAULT now());
-CREATE TABLE IF NOT EXISTS blocks(by_id INT, target INT, reason TEXT DEFAULT '', created TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(by_id, target));`;
+CREATE TABLE IF NOT EXISTS blocks(by_id INT, target INT, reason TEXT DEFAULT '', created TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(by_id, target));
+ALTER TABLE users ADD COLUMN IF NOT EXISTS photo BYTEA;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS photo_v INT NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS posts(id SERIAL PRIMARY KEY, user_id INT NOT NULL, caption TEXT NOT NULL DEFAULT '', image BYTEA,
+  is_story BOOLEAN NOT NULL DEFAULT false, created TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS likes(post_id INT REFERENCES posts(id) ON DELETE CASCADE, user_id INT, PRIMARY KEY(post_id, user_id));
+CREATE TABLE IF NOT EXISTS post_reports(post_id INT REFERENCES posts(id) ON DELETE CASCADE, by_id INT, reason TEXT DEFAULT '',
+  created TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(post_id, by_id));`;
 
-const PUB = `id, name, gender, course, bio, date_part('year', age(dob))::int AS age`;
+const PUB = `id, name, gender, course, bio, date_part('year', age(dob))::int AS age, (photo IS NOT NULL) AS has_photo, photo_v`;
 const wrap = fn => (req, res) => fn(req, res).catch(e => { console.error(e); res.status(500).json({ error: 'Something went wrong.' }); });
 const app = express();
-app.use(express.json({ limit: '20kb' }));
+const json = express.json({ limit: '20kb' }), bigJson = express.json({ limit: '1200kb' });
+app.use((req, res, next) => (req.path === '/api/posts' && req.method === 'POST' ? bigJson : json)(req, res, next));
 app.use(cookieParser());
 app.use(express.static('public'));
 
@@ -66,7 +74,8 @@ app.post('/api/login', limiter, wrap(async (req, res) => {
 app.post('/api/logout', (req, res) => { res.clearCookie('t'); res.json({ ok: true }); });
 
 app.get('/api/me', auth, (req, res) => {
-  const { id, name, gender, course, bio, age, looking_for } = req.user; res.json({ id, name, gender, course, bio, age, looking_for });
+  const { id, name, gender, course, bio, age, looking_for, has_photo, photo_v } = req.user;
+  res.json({ id, name, gender, course, bio, age, looking_for, has_photo, photo_v });
 });
 
 app.put('/api/me', auth, wrap(async (req, res) => {
@@ -96,10 +105,19 @@ app.post('/api/swipe', auth, wrap(async (req, res) => {
 }));
 
 app.get('/api/matches', auth, wrap(async (req, res) => {
-  res.json(await q(`SELECT u.id, u.name, u.course, date_part('year', age(u.dob))::int AS age
+  res.json(await q(`SELECT u.id, u.name, u.course, date_part('year', age(u.dob))::int AS age, (u.photo IS NOT NULL) AS has_photo, u.photo_v
     FROM swipes a JOIN swipes b ON a.from_id=b.to_id AND a.to_id=b.from_id JOIN users u ON u.id=a.to_id
     WHERE a.from_id=$1 AND a.liked AND b.liked
     AND NOT ${BLOCKED.replace(/\$2/g, 'u.id')} ORDER BY u.name`, [req.user.id]));
+}));
+
+app.get('/api/chats', auth, wrap(async (req, res) => {
+  res.json(await q(`SELECT u.id, u.name, (u.photo IS NOT NULL) AS has_photo, u.photo_v, m.body AS last, m.created, (m.from_id=$1) AS mine
+    FROM swipes a JOIN swipes b ON a.from_id=b.to_id AND a.to_id=b.from_id JOIN users u ON u.id=a.to_id
+    LEFT JOIN LATERAL (SELECT body, created, from_id FROM messages
+      WHERE (from_id=$1 AND to_id=u.id) OR (from_id=u.id AND to_id=$1) ORDER BY id DESC LIMIT 1) m ON true
+    WHERE a.from_id=$1 AND a.liked AND b.liked AND NOT ${BLOCKED.replace(/\$2/g, 'u.id')}
+    ORDER BY m.created DESC NULLS LAST, u.name`, [req.user.id]));
 }));
 
 const canChat = async (me, o) => o && (await q(`SELECT ${MATCH} AND NOT ${BLOCKED} AS ok`, [me, o]))[0].ok;
@@ -125,6 +143,88 @@ app.post('/api/block', auth, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
+const POSTQ = `SELECT p.id, p.user_id, p.caption, p.created, (p.image IS NOT NULL) AS has_image,
+  u.name, (u.photo IS NOT NULL) AS has_photo, u.photo_v, (p.user_id=$1) AS mine,
+  (SELECT COUNT(*)::int FROM likes l WHERE l.post_id=p.id) AS likes,
+  EXISTS(SELECT 1 FROM likes l WHERE l.post_id=p.id AND l.user_id=$1) AS liked
+  FROM posts p JOIN users u ON u.id=p.user_id
+  WHERE p.is_story=$2 AND NOT EXISTS(SELECT 1 FROM blocks WHERE (by_id=$1 AND target=p.user_id) OR (by_id=p.user_id AND target=$1))
+  AND NOT EXISTS(SELECT 1 FROM post_reports r WHERE r.post_id=p.id AND r.by_id=$1)`;
+const postLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 30 });
+
+app.get('/api/feed', auth, wrap(async (req, res) => res.json(await q(POSTQ + ' ORDER BY p.id DESC LIMIT 30', [req.user.id, false]))));
+app.get('/api/stories', auth, wrap(async (req, res) => res.json(await q(
+  POSTQ + ` AND p.created > now() - interval '24 hours' ORDER BY (p.user_id=$1) DESC, p.user_id, p.id LIMIT 100`, [req.user.id, true]))));
+
+app.post('/api/posts', auth, postLimiter, wrap(async (req, res) => {
+  const caption = clean(req.body.caption, 300), story = !!req.body.story;
+  let image = null;
+  if (req.body.image) {
+    const m = /^data:image\/jpeg;base64,([A-Za-z0-9+/=]+)$/.exec(String(req.body.image));
+    image = m && Buffer.from(m[1], 'base64');
+    if (!image || image.length < 100 || image.length > 700 * 1024 || image[0] !== 0xFF || image[1] !== 0xD8 || image[2] !== 0xFF)
+      return res.status(400).json({ error: 'That photo couldn\u2019t be used.' });
+  }
+  if (story ? !image : (!caption && !image)) return res.status(400).json({ error: story ? 'Add a photo to your story.' : 'Write something or add a photo.' });
+  const [p] = await q('INSERT INTO posts(user_id,caption,image,is_story) VALUES($1,$2,$3,$4) RETURNING id', [req.user.id, caption, image, story]);
+  res.json({ id: p.id });
+}));
+
+app.post('/api/posts/:id/like', auth, wrap(async (req, res) => {
+  const id = +req.params.id, me = req.user.id;
+  if (!(await q('SELECT 1 FROM posts WHERE id=$1', [id])).length) return res.sendStatus(404);
+  const d = await q('DELETE FROM likes WHERE post_id=$1 AND user_id=$2 RETURNING 1', [id, me]);
+  if (!d.length) await q('INSERT INTO likes VALUES($1,$2)', [id, me]);
+  res.json({ liked: !d.length });
+}));
+
+app.delete('/api/posts/:id', auth, wrap(async (req, res) => {
+  await q('DELETE FROM posts WHERE id=$1 AND user_id=$2', [+req.params.id, req.user.id]); res.json({ ok: true });
+}));
+
+app.post('/api/posts/:id/report', auth, wrap(async (req, res) => {
+  if (!(await q('SELECT 1 FROM posts WHERE id=$1', [+req.params.id])).length) return res.sendStatus(404);
+  await q('INSERT INTO post_reports(post_id,by_id,reason) VALUES($1,$2,$3) ON CONFLICT DO NOTHING', [+req.params.id, req.user.id, clean(req.body.reason, 300)]);
+  res.json({ ok: true });
+}));
+
+app.get('/api/post-image/:id', auth, wrap(async (req, res) => {
+  const [p] = await q(`SELECT image FROM posts WHERE id=$2 AND image IS NOT NULL
+    AND (is_story=false OR created > now() - interval '24 hours' OR user_id=$1)
+    AND (user_id=$1 OR NOT EXISTS(SELECT 1 FROM blocks WHERE (by_id=$1 AND target=user_id) OR (by_id=user_id AND target=$1)))`,
+    [req.user.id, +req.params.id]);
+  if (!p) return res.sendStatus(404);
+  res.set({ 'Content-Type': 'image/jpeg', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=86400' });
+  res.send(p.image);
+}));
+
+const purge = () => q(`DELETE FROM posts WHERE is_story AND created < now() - interval '24 hours'`).catch(console.error);
+
+app.post('/api/photo', auth, express.raw({ type: 'image/jpeg', limit: '600kb' }), wrap(async (req, res) => {
+  const b = req.body;
+  if (!Buffer.isBuffer(b) || b.length < 100 || b[0] !== 0xFF || b[1] !== 0xD8 || b[2] !== 0xFF)
+    return res.status(400).json({ error: 'Upload a JPG or PNG photo.' });
+  await q('UPDATE users SET photo=$1, photo_v=photo_v+1 WHERE id=$2', [b, req.user.id]);
+  res.json({ ok: true });
+}));
+
+app.delete('/api/photo', auth, wrap(async (req, res) => {
+  await q('UPDATE users SET photo=NULL, photo_v=photo_v+1 WHERE id=$1', [req.user.id]);
+  res.json({ ok: true });
+}));
+
+app.get('/api/photo/:id', auth, wrap(async (req, res) => {
+  const [p] = await q(`SELECT photo FROM users WHERE id=$2 AND photo IS NOT NULL AND ($2=$1 OR NOT ${BLOCKED})`,
+    [req.user.id, +req.params.id]);
+  if (!p) return res.sendStatus(404);
+  res.set({ 'Content-Type': 'image/jpeg', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=86400' });
+  res.send(p.photo);
+}));
+
+app.use((err, req, res, next) => res.status(err.status || 500)
+  .json({ error: err.status === 413 ? 'That photo is too large.' : 'Something went wrong.' }));
+
 pool.query(SCHEMA)
-  .then(() => app.listen(PORT, () => console.log(`Spark running on http://localhost:${PORT}`)))
+  .then(() => { purge(); setInterval(purge, 36e5); app.listen(PORT, () => console.log(`Spark running on http://localhost:${PORT}`)); })
   .catch(e => { console.error('Database connection failed. Check DATABASE_URL.\n', e.message); process.exit(1); });
+// Working on the Chats feature

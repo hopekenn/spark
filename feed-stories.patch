@@ -1,0 +1,197 @@
+diff --git a/public/index.html b/public/index.html
+index 4772dfc..dc15939 100644
+--- a/public/index.html
++++ b/public/index.html
+@@ -30,7 +30,7 @@ button.go{background:var(--lime);color:var(--ink);box-shadow:0 0 24px #C6FF3D55}
+ .row{display:flex;gap:10px;align-items:center}.sp{justify-content:space-between}
+ .err{color:#FF7A9C;min-height:1.4em;margin:8px 0 0}.ok{color:var(--lime)}
+ .top{display:flex;justify-content:space-between;align-items:center;padding:6px 0 14px}
+-.tabs{display:flex;gap:6px}.tabs button{background:transparent;color:var(--mut);box-shadow:none;padding:9px 12px}.when{margin-left:auto;font-size:.8rem;color:var(--mut);white-space:nowrap}.prev{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px}.tabs .on{background:var(--panel);color:var(--lime)}
++.tabs{display:flex;gap:6px}.tabs button{background:transparent;color:var(--mut);box-shadow:none;padding:9px 8px;font-size:.92rem}.when{margin-left:auto;font-size:.8rem;color:var(--mut);white-space:nowrap}.prev{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px}.tabs .on{background:var(--panel);color:var(--lime)}
+ .app{max-width:480px;margin:0 auto}
+ .big{height:300px;border-radius:18px;background:linear-gradient(160deg,var(--vio),var(--pink));display:grid;place-items:center;font-size:6rem;font-weight:900;margin-bottom:14px}
+ .muted{color:var(--mut)}.name{font-size:1.8rem;font-weight:900;letter-spacing:-.03em}
+@@ -39,6 +39,14 @@ button.go{background:var(--lime);color:var(--ink);box-shadow:0 0 24px #C6FF3D55}
+ .b{max-width:80%;padding:9px 14px;border-radius:18px;background:var(--ink);overflow-wrap:anywhere}.b.me{align-self:flex-end;background:var(--vio)}
+ .item{cursor:pointer;display:flex;gap:12px;align-items:center}.dot{width:46px;height:46px;border-radius:50%;background:linear-gradient(160deg,var(--vio),var(--pink));display:grid;place-items:center;font-weight:900}
+ .big{overflow:hidden}.big img,.dot img{width:100%;height:100%;object-fit:cover}.dot{overflow:hidden}.pp{display:flex;gap:14px;align-items:center;margin-top:12px}.pp .dot{width:84px;height:84px;font-size:2rem;flex:none}.pp button{padding:8px 14px;font-weight:600}
++.stories{display:flex;gap:12px;overflow-x:auto;padding:4px 2px 12px}
++.st{background:none;box-shadow:none;padding:0;display:flex;flex-direction:column;align-items:center;gap:4px;min-width:64px;color:var(--txt)}
++.st small{font-size:.75rem;font-weight:600;max-width:64px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
++.st .dot{width:58px;height:58px}.dot.ring{box-shadow:0 0 0 3px var(--ink),0 0 0 5px var(--pink)}.st.add .dot{background:var(--panel);border:2px dashed var(--line);font-size:1.6rem}
++.pimg{width:100%;max-height:420px;object-fit:cover;border-radius:14px;margin:8px 0;display:block}
++.dot.sm{width:36px;height:36px;font-size:.9rem;flex:none}.lk.liked{color:var(--pink);border-color:var(--pink)}button.sm2{padding:6px 12px;font-weight:500}
++.ov{position:fixed;inset:0;background:rgba(8,6,20,.94);z-index:50;display:grid;place-items:center;padding:16px;cursor:pointer}
++.sv{width:min(420px,100%)}.sv img{width:100%;max-height:72vh;object-fit:contain;border-radius:16px;margin:12px 0}
+ .hide{display:none}
+ @media(max-width:760px){.hero{grid-template-columns:1fr;padding-top:10px}.stage{display:none}}
+ </style></head><body><div class="wrap" id="root"></div>
+@@ -70,10 +78,10 @@ function landing(mode='signup'){
+ 
+ function shell(active){
+   root.innerHTML=`<div class="app"><div class="top"><span class="logo">spark<i>.</i></span>
+-  <div class="tabs">${[['discover','Discover'],['matches','Matches'],['chats','Chats'],['profile','Me']].map(([k,l])=>`<button class="${k==active?'on':''}" data-k="${k}">${l}</button>`).join('')}</div></div><div id="v"></div></div>`;
++  <div class="tabs">${[['discover','Discover'],['feed','Feed'],['matches','Matches'],['chats','Chats'],['profile','Me']].map(([k,l])=>`<button class="${k==active?'on':''}" data-k="${k}">${l}</button>`).join('')}</div></div><div id="v"></div></div>`;
+   root.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>go(b.dataset.k));
+ }
+-function go(k){clearInterval(poll);shell(k);({discover,matches,chats,profile})[k]()}
++function go(k){clearInterval(poll);shell(k);({discover,feed,matches,chats,profile})[k]()}
+ 
+ async function discover(){
+   const v=$('#v');
+@@ -98,6 +106,59 @@ async function matches(){
+   v.querySelectorAll('.item').forEach(el=>el.onclick=()=>chat(list.find(u=>u.id==el.dataset.id)));
+ }
+ 
++const apic=p=>pic({id:p.user_id,name:p.name,has_photo:p.has_photo,photo_v:p.photo_v});
++const ago=t=>{const s=(Date.now()-new Date(t))/1000;return s<60?'now':s<3600?Math.floor(s/60)+'m':s<86400?Math.floor(s/3600)+'h':Math.floor(s/86400)+'d'};
++async function shrink(f,max=1080){
++  const b=await createImageBitmap(f,{imageOrientation:'from-image'}).catch(()=>{throw new Error('Couldn\u2019t read that image. Try a JPG or PNG.')});
++  const k=Math.min(1,max/Math.max(b.width,b.height)),c=document.createElement('canvas');
++  c.width=Math.round(b.width*k);c.height=Math.round(b.height*k);c.getContext('2d').drawImage(b,0,0,c.width,c.height);
++  return c.toDataURL('image/jpeg',.8)}
++
++const postCard=p=>`<div class="card post"><div class="row"><span class="dot sm">${apic(p)}</span><b>${esc(p.name)}</b><span class="when">${ago(p.created)}</span></div>
++  ${p.caption?`<p>${esc(p.caption)}</p>`:''}${p.has_image?`<img class="pimg" loading="lazy" alt="Post photo" src="/api/post-image/${p.id}">`:''}
++  <div class="row sp"><button class="ghost lk ${p.liked?'liked':''}" data-like="${p.id}" data-liked="${p.liked?1:0}" data-n="${p.likes}" type="button">${p.liked?'♥':'♡'} ${p.likes}</button>
++  ${p.mine?`<button class="ghost sm2" data-del="${p.id}" type="button">Delete</button>`:`<button class="ghost sm2" data-rep="${p.id}" type="button">Report</button>`}</div></div>`;
++
++function viewStories(list,i){
++  let t;const o=document.createElement('div');o.className='ov';document.body.appendChild(o);
++  const k=e=>{if(e.key==='Escape')close()};document.addEventListener('keydown',k);
++  const close=()=>{clearTimeout(t);document.removeEventListener('keydown',k);o.remove()};
++  const show=()=>{if(i>=list.length)return close();const s=list[i];clearTimeout(t);
++    o.innerHTML=`<div class="sv"><div class="row sp"><b>${s.mine?'Your story':esc(s.name)} <small class="muted">${ago(s.created)}</small></b>
++      <button class="ghost" id="cl" type="button" aria-label="Close">✕</button></div>
++      <img src="/api/post-image/${s.id}" alt="Story from ${esc(s.name)}">${s.caption?`<p>${esc(s.caption)}</p>`:''}</div>`;
++    o.querySelector('#cl').onclick=e=>{e.stopPropagation();close()};t=setTimeout(()=>{i++;show()},5000)};
++  o.onclick=()=>{i++;show()};show();
++}
++
++async function feed(){
++  const v=$('#v');v.innerHTML='<p class="muted">Loading\u2026</p>';
++  const [posts,stories]=await Promise.all([api('feed'),api('stories')]);
++  const authors=[...new Map(stories.map(s=>[s.user_id,s])).values()];
++  v.innerHTML=`<div class="stories"><button class="st add" id="addst" type="button"><span class="dot">+</span><small>Your story</small></button>
++   ${authors.map(a=>`<button class="st" data-u="${a.user_id}" type="button"><span class="dot ring">${apic(a)}</span><small>${a.mine?'You':esc(a.name)}</small></button>`).join('')}</div>
++   <input id="stf" type="file" accept="image/*" hidden>
++   <div class="card"><textarea id="cap" rows="2" maxlength="300" placeholder="What\u2019s happening on campus?"></textarea>
++   <img id="pv" class="pimg hide" alt="Photo preview"><p class="err" id="fe"></p>
++   <div class="row sp"><span><input id="pf" type="file" accept="image/*" hidden><button class="ghost" id="pk" type="button">Add photo</button></span><button class="go" id="pb">Post</button></div></div>
++   ${posts.map(postCard).join('')||'<div class="card"><h2>No posts yet</h2><p class="muted">Be the first to post something.</p></div>'}`;
++  let img=null;
++  $('#pk').onclick=()=>$('#pf').click();
++  $('#pf').onchange=async e=>{const f=e.target.files[0];if(!f)return;
++    try{img=await shrink(f);$('#pv').src=img;$('#pv').classList.remove('hide');$('#fe').textContent=''}catch(er){$('#fe').textContent=er.message}};
++  $('#pb').onclick=async()=>{try{await api('posts','POST',{caption:$('#cap').value,image:img});feed()}catch(e){$('#fe').textContent=e.message}};
++  $('#addst').onclick=()=>$('#stf').click();
++  $('#stf').onchange=async e=>{const f=e.target.files[0];if(!f)return;
++    try{await api('posts','POST',{story:true,image:await shrink(f)});feed()}catch(er){alert(er.message)}};
++  v.querySelectorAll('.st[data-u]').forEach(b=>b.onclick=()=>viewStories(stories,stories.findIndex(s=>s.user_id==b.dataset.u)));
++  v.querySelectorAll('[data-like]').forEach(b=>b.onclick=async()=>{
++    const r=await api('posts/'+b.dataset.like+'/like','POST'),n=+b.dataset.n+(r.liked?1:0)-(b.dataset.liked==='1'?1:0);
++    b.dataset.liked=r.liked?'1':'0';b.dataset.n=n;b.textContent=(r.liked?'♥ ':'♡ ')+n;b.classList.toggle('liked',r.liked)});
++  v.querySelectorAll('[data-del]').forEach(b=>b.onclick=async()=>{if(confirm('Delete this post?')){await api('posts/'+b.dataset.del,'DELETE');feed()}});
++  v.querySelectorAll('[data-rep]').forEach(b=>b.onclick=async()=>{const reason=prompt('What\u2019s the problem with this post?');
++    if(reason===null)return;await api('posts/'+b.dataset.rep+'/report','POST',{reason});feed()});
++}
++
+ function when(t){const d=new Date(t),n=new Date();
+   return d.toDateString()===n.toDateString()?d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}):d.toLocaleDateString([],{month:'short',day:'numeric'})}
+ 
+diff --git a/server.js b/server.js
+index 204d0d4..0ad9b7b 100644
+--- a/server.js
++++ b/server.js
+@@ -21,12 +21,18 @@ CREATE TABLE IF NOT EXISTS swipes(from_id INT, to_id INT, liked BOOLEAN, PRIMARY
+ CREATE TABLE IF NOT EXISTS messages(id SERIAL PRIMARY KEY, from_id INT, to_id INT, body TEXT, created TIMESTAMPTZ DEFAULT now());
+ CREATE TABLE IF NOT EXISTS blocks(by_id INT, target INT, reason TEXT DEFAULT '', created TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(by_id, target));
+ ALTER TABLE users ADD COLUMN IF NOT EXISTS photo BYTEA;
+-ALTER TABLE users ADD COLUMN IF NOT EXISTS photo_v INT NOT NULL DEFAULT 0;`;
++ALTER TABLE users ADD COLUMN IF NOT EXISTS photo_v INT NOT NULL DEFAULT 0;
++CREATE TABLE IF NOT EXISTS posts(id SERIAL PRIMARY KEY, user_id INT NOT NULL, caption TEXT NOT NULL DEFAULT '', image BYTEA,
++  is_story BOOLEAN NOT NULL DEFAULT false, created TIMESTAMPTZ DEFAULT now());
++CREATE TABLE IF NOT EXISTS likes(post_id INT REFERENCES posts(id) ON DELETE CASCADE, user_id INT, PRIMARY KEY(post_id, user_id));
++CREATE TABLE IF NOT EXISTS post_reports(post_id INT REFERENCES posts(id) ON DELETE CASCADE, by_id INT, reason TEXT DEFAULT '',
++  created TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(post_id, by_id));`;
+ 
+ const PUB = `id, name, gender, course, bio, date_part('year', age(dob))::int AS age, (photo IS NOT NULL) AS has_photo, photo_v`;
+ const wrap = fn => (req, res) => fn(req, res).catch(e => { console.error(e); res.status(500).json({ error: 'Something went wrong.' }); });
+ const app = express();
+-app.use(express.json({ limit: '20kb' }));
++const json = express.json({ limit: '20kb' }), bigJson = express.json({ limit: '1200kb' });
++app.use((req, res, next) => (req.path === '/api/posts' && req.method === 'POST' ? bigJson : json)(req, res, next));
+ app.use(cookieParser());
+ app.use(express.static('public'));
+ 
+@@ -139,6 +145,63 @@ app.post('/api/block', auth, wrap(async (req, res) => {
+   res.json({ ok: true });
+ }));
+ 
++const POSTQ = `SELECT p.id, p.user_id, p.caption, p.created, (p.image IS NOT NULL) AS has_image,
++  u.name, (u.photo IS NOT NULL) AS has_photo, u.photo_v, (p.user_id=$1) AS mine,
++  (SELECT COUNT(*)::int FROM likes l WHERE l.post_id=p.id) AS likes,
++  EXISTS(SELECT 1 FROM likes l WHERE l.post_id=p.id AND l.user_id=$1) AS liked
++  FROM posts p JOIN users u ON u.id=p.user_id
++  WHERE p.is_story=$2 AND NOT EXISTS(SELECT 1 FROM blocks WHERE (by_id=$1 AND target=p.user_id) OR (by_id=p.user_id AND target=$1))
++  AND NOT EXISTS(SELECT 1 FROM post_reports r WHERE r.post_id=p.id AND r.by_id=$1)`;
++const postLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 30 });
++
++app.get('/api/feed', auth, wrap(async (req, res) => res.json(await q(POSTQ + ' ORDER BY p.id DESC LIMIT 30', [req.user.id, false]))));
++app.get('/api/stories', auth, wrap(async (req, res) => res.json(await q(
++  POSTQ + ` AND p.created > now() - interval '24 hours' ORDER BY (p.user_id=$1) DESC, p.user_id, p.id LIMIT 100`, [req.user.id, true]))));
++
++app.post('/api/posts', auth, postLimiter, wrap(async (req, res) => {
++  const caption = clean(req.body.caption, 300), story = !!req.body.story;
++  let image = null;
++  if (req.body.image) {
++    const m = /^data:image\/jpeg;base64,([A-Za-z0-9+/=]+)$/.exec(String(req.body.image));
++    image = m && Buffer.from(m[1], 'base64');
++    if (!image || image.length < 100 || image.length > 700 * 1024 || image[0] !== 0xFF || image[1] !== 0xD8 || image[2] !== 0xFF)
++      return res.status(400).json({ error: 'That photo couldn\u2019t be used.' });
++  }
++  if (story ? !image : (!caption && !image)) return res.status(400).json({ error: story ? 'Add a photo to your story.' : 'Write something or add a photo.' });
++  const [p] = await q('INSERT INTO posts(user_id,caption,image,is_story) VALUES($1,$2,$3,$4) RETURNING id', [req.user.id, caption, image, story]);
++  res.json({ id: p.id });
++}));
++
++app.post('/api/posts/:id/like', auth, wrap(async (req, res) => {
++  const id = +req.params.id, me = req.user.id;
++  if (!(await q('SELECT 1 FROM posts WHERE id=$1', [id])).length) return res.sendStatus(404);
++  const d = await q('DELETE FROM likes WHERE post_id=$1 AND user_id=$2 RETURNING 1', [id, me]);
++  if (!d.length) await q('INSERT INTO likes VALUES($1,$2)', [id, me]);
++  res.json({ liked: !d.length });
++}));
++
++app.delete('/api/posts/:id', auth, wrap(async (req, res) => {
++  await q('DELETE FROM posts WHERE id=$1 AND user_id=$2', [+req.params.id, req.user.id]); res.json({ ok: true });
++}));
++
++app.post('/api/posts/:id/report', auth, wrap(async (req, res) => {
++  if (!(await q('SELECT 1 FROM posts WHERE id=$1', [+req.params.id])).length) return res.sendStatus(404);
++  await q('INSERT INTO post_reports(post_id,by_id,reason) VALUES($1,$2,$3) ON CONFLICT DO NOTHING', [+req.params.id, req.user.id, clean(req.body.reason, 300)]);
++  res.json({ ok: true });
++}));
++
++app.get('/api/post-image/:id', auth, wrap(async (req, res) => {
++  const [p] = await q(`SELECT image FROM posts WHERE id=$2 AND image IS NOT NULL
++    AND (is_story=false OR created > now() - interval '24 hours' OR user_id=$1)
++    AND (user_id=$1 OR NOT EXISTS(SELECT 1 FROM blocks WHERE (by_id=$1 AND target=user_id) OR (by_id=user_id AND target=$1)))`,
++    [req.user.id, +req.params.id]);
++  if (!p) return res.sendStatus(404);
++  res.set({ 'Content-Type': 'image/jpeg', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=86400' });
++  res.send(p.image);
++}));
++
++const purge = () => q(`DELETE FROM posts WHERE is_story AND created < now() - interval '24 hours'`).catch(console.error);
++
+ app.post('/api/photo', auth, express.raw({ type: 'image/jpeg', limit: '600kb' }), wrap(async (req, res) => {
+   const b = req.body;
+   if (!Buffer.isBuffer(b) || b.length < 100 || b[0] !== 0xFF || b[1] !== 0xD8 || b[2] !== 0xFF)
+@@ -164,5 +227,5 @@ app.use((err, req, res, next) => res.status(err.status || 500)
+   .json({ error: err.status === 413 ? 'That photo is too large.' : 'Something went wrong.' }));
+ 
+ pool.query(SCHEMA)
+-  .then(() => app.listen(PORT, () => console.log(`Spark running on http://localhost:${PORT}`)))
++  .then(() => { purge(); setInterval(purge, 36e5); app.listen(PORT, () => console.log(`Spark running on http://localhost:${PORT}`)); })
+   .catch(e => { console.error('Database connection failed. Check DATABASE_URL.\n', e.message); process.exit(1); });
