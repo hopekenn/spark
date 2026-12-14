@@ -128,3 +128,4 @@ app.post('/api/block', auth, wrap(async (req, res) => {
 pool.query(SCHEMA)
   .then(() => app.listen(PORT, () => console.log(`Spark running on http://localhost:${PORT}`)))
   .catch(e => { console.error('Database connection failed. Check DATABASE_URL.\n', e.message); process.exit(1); });
+// Working on the Chats feature
