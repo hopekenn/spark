@@ -32,7 +32,12 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS read_at TIMESTAMPTZ;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS image BYTEA;
 CREATE TABLE IF NOT EXISTS message_reactions(message_id INT REFERENCES messages(id) ON DELETE CASCADE, user_id INT, emoji TEXT,
-  PRIMARY KEY(message_id, user_id));`;
+  PRIMARY KEY(message_id, user_id));
+ALTER TABLE posts ADD COLUMN IF NOT EXISTS edited_at TIMESTAMPTZ;
+CREATE TABLE IF NOT EXISTS comments(id SERIAL PRIMARY KEY, post_id INT REFERENCES posts(id) ON DELETE CASCADE, user_id INT NOT NULL,
+  body TEXT NOT NULL, created TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS saves(post_id INT REFERENCES posts(id) ON DELETE CASCADE, user_id INT, created TIMESTAMPTZ DEFAULT now(),
+  PRIMARY KEY(post_id, user_id));`;
 
 const PUB = `id, name, gender, course, bio, date_part('year', age(dob))::int AS age, (photo IS NOT NULL) AS has_photo, photo_v`;
 const wrap = fn => (req, res) => fn(req, res).catch(e => { console.error(e); res.status(500).json({ error: 'Something went wrong.' }); });
@@ -190,7 +195,9 @@ app.post('/api/message/:id/react', auth, wrap(async (req, res) => {
 const POSTQ = `SELECT p.id, p.user_id, p.caption, p.created, (p.image IS NOT NULL) AS has_image,
   u.name, (u.photo IS NOT NULL) AS has_photo, u.photo_v, (p.user_id=$1) AS mine,
   (SELECT COUNT(*)::int FROM likes l WHERE l.post_id=p.id) AS likes,
-  EXISTS(SELECT 1 FROM likes l WHERE l.post_id=p.id AND l.user_id=$1) AS liked
+  EXISTS(SELECT 1 FROM likes l WHERE l.post_id=p.id AND l.user_id=$1) AS liked,
+  (SELECT COUNT(*)::int FROM comments c WHERE c.post_id=p.id) AS comments,
+  EXISTS(SELECT 1 FROM saves s WHERE s.post_id=p.id AND s.user_id=$1) AS saved, p.edited_at
   FROM posts p JOIN users u ON u.id=p.user_id
   WHERE p.is_story=$2 AND NOT EXISTS(SELECT 1 FROM blocks WHERE (by_id=$1 AND target=p.user_id) OR (by_id=p.user_id AND target=$1))
   AND NOT EXISTS(SELECT 1 FROM post_reports r WHERE r.post_id=p.id AND r.by_id=$1)`;
@@ -216,7 +223,9 @@ app.post('/api/posts', auth, postLimiter, wrap(async (req, res) => {
 
 app.post('/api/posts/:id/like', auth, wrap(async (req, res) => {
   const id = +req.params.id, me = req.user.id;
-  if (!(await q('SELECT 1 FROM posts WHERE id=$1', [id])).length) return res.sendStatus(404);
+  if (!(await q(`SELECT 1 FROM posts p WHERE p.id=$2 AND (NOT p.is_story OR p.created > now() - interval '24 hours')
+    AND (p.user_id=$1 OR NOT EXISTS(SELECT 1 FROM blocks WHERE (by_id=$1 AND target=p.user_id) OR (by_id=p.user_id AND target=$1)))`, [me, id])).length)
+    return res.sendStatus(404);
   const d = await q('DELETE FROM likes WHERE post_id=$1 AND user_id=$2 RETURNING 1', [id, me]);
   if (!d.length) await q('INSERT INTO likes VALUES($1,$2)', [id, me]);
   res.json({ liked: !d.length });
@@ -240,6 +249,50 @@ app.get('/api/post-image/:id', auth, wrap(async (req, res) => {
   if (!p) return res.sendStatus(404);
   res.set({ 'Content-Type': 'image/jpeg', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=86400' });
   res.send(p.image);
+}));
+
+const visible = (me, id) => q(`SELECT user_id FROM posts WHERE id=$2 AND NOT is_story
+  AND NOT EXISTS(SELECT 1 FROM blocks WHERE (by_id=$1 AND target=user_id) OR (by_id=user_id AND target=$1))`, [me, id]).then(r => r[0]);
+
+app.get('/api/saved', auth, wrap(async (req, res) => res.json(await q(
+  POSTQ + ` AND EXISTS(SELECT 1 FROM saves s2 WHERE s2.post_id=p.id AND s2.user_id=$1) ORDER BY p.id DESC LIMIT 50`, [req.user.id, false]))));
+
+app.post('/api/posts/:id/save', auth, wrap(async (req, res) => {
+  const id = +req.params.id, me = req.user.id;
+  if (!(await visible(me, id))) return res.sendStatus(404);
+  const d = await q('DELETE FROM saves WHERE post_id=$1 AND user_id=$2 RETURNING 1', [id, me]);
+  if (!d.length) await q('INSERT INTO saves(post_id,user_id) VALUES($1,$2)', [id, me]);
+  res.json({ saved: !d.length });
+}));
+
+app.put('/api/posts/:id', auth, wrap(async (req, res) => {
+  const r = await q(`UPDATE posts SET edited_at = CASE WHEN caption<>$1 THEN now() ELSE edited_at END, caption=$1
+    WHERE id=$2 AND user_id=$3 AND NOT is_story AND (image IS NOT NULL OR $1<>'') RETURNING id`,
+    [clean(req.body.caption, 300), +req.params.id, req.user.id]);
+  if (!r.length) return res.status(400).json({ error: 'Couldn\u2019t save. A post needs text or a photo.' });
+  res.json({ ok: true });
+}));
+
+app.get('/api/posts/:id/comments', auth, wrap(async (req, res) => {
+  if (!(await visible(req.user.id, +req.params.id))) return res.sendStatus(404);
+  res.json(await q(`SELECT c.id, c.user_id, c.body, c.created, u.name, (u.photo IS NOT NULL) AS has_photo, u.photo_v,
+      (c.user_id=$1 OR p.user_id=$1) AS can_delete
+    FROM comments c JOIN users u ON u.id=c.user_id JOIN posts p ON p.id=c.post_id
+    WHERE c.post_id=$2 AND NOT EXISTS(SELECT 1 FROM blocks WHERE (by_id=$1 AND target=c.user_id) OR (by_id=c.user_id AND target=$1))
+    ORDER BY c.id LIMIT 200`, [req.user.id, +req.params.id]));
+}));
+
+app.post('/api/posts/:id/comments', rateLimit({ windowMs: 60000, max: 20 }), auth, wrap(async (req, res) => {
+  const id = +req.params.id, body = clean(req.body.body, 300);
+  if (!body) return res.status(400).json({ error: 'Write a comment first.' });
+  if (!(await visible(req.user.id, id))) return res.sendStatus(404);
+  await q('INSERT INTO comments(post_id,user_id,body) VALUES($1,$2,$3)', [id, req.user.id, body]);
+  res.json({ ok: true });
+}));
+
+app.delete('/api/comments/:id', auth, wrap(async (req, res) => {
+  await q('DELETE FROM comments c USING posts p WHERE c.id=$1 AND p.id=c.post_id AND (c.user_id=$2 OR p.user_id=$2)', [+req.params.id, req.user.id]);
+  res.json({ ok: true });
 }));
 
 const purge = () => q(`DELETE FROM posts WHERE is_story AND created < now() - interval '24 hours'`).catch(console.error);
