@@ -1,3 +1,4 @@
+require('dotenv').config();
 const express = require('express');
 const { Pool } = require('pg');
 const bcrypt = require('bcryptjs');
@@ -26,13 +27,18 @@ CREATE TABLE IF NOT EXISTS posts(id SERIAL PRIMARY KEY, user_id INT NOT NULL, ca
   is_story BOOLEAN NOT NULL DEFAULT false, created TIMESTAMPTZ DEFAULT now());
 CREATE TABLE IF NOT EXISTS likes(post_id INT REFERENCES posts(id) ON DELETE CASCADE, user_id INT, PRIMARY KEY(post_id, user_id));
 CREATE TABLE IF NOT EXISTS post_reports(post_id INT REFERENCES posts(id) ON DELETE CASCADE, by_id INT, reason TEXT DEFAULT '',
-  created TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(post_id, by_id));`;
+  created TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(post_id, by_id));
+ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS read_at TIMESTAMPTZ;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS image BYTEA;
+CREATE TABLE IF NOT EXISTS message_reactions(message_id INT REFERENCES messages(id) ON DELETE CASCADE, user_id INT, emoji TEXT,
+  PRIMARY KEY(message_id, user_id));`;
 
 const PUB = `id, name, gender, course, bio, date_part('year', age(dob))::int AS age, (photo IS NOT NULL) AS has_photo, photo_v`;
 const wrap = fn => (req, res) => fn(req, res).catch(e => { console.error(e); res.status(500).json({ error: 'Something went wrong.' }); });
 const app = express();
 const json = express.json({ limit: '20kb' }), bigJson = express.json({ limit: '1200kb' });
-app.use((req, res, next) => (req.path === '/api/posts' && req.method === 'POST' ? bigJson : json)(req, res, next));
+app.use((req, res, next) => (req.method === 'POST' && /^\/api\/(posts|messages\/\d+)$/.test(req.path) ? bigJson : json)(req, res, next));
 app.use(cookieParser());
 app.use(express.static('public'));
 
@@ -41,6 +47,7 @@ async function auth(req, res, next) {
     const { id } = jwt.verify(req.cookies.t, SECRET);
     const [u] = await q(`SELECT *, ${PUB} FROM users WHERE id=$1`, [id]);
     if (!u) throw 0;
+    q(`UPDATE users SET last_seen=now() WHERE id=$1 AND (last_seen IS NULL OR last_seen < now() - interval '30 seconds')`, [id]).catch(() => {});
     req.user = u; next();
   } catch { res.status(401).json({ error: 'Not signed in' }); }
 }
@@ -112,9 +119,10 @@ app.get('/api/matches', auth, wrap(async (req, res) => {
 }));
 
 app.get('/api/chats', auth, wrap(async (req, res) => {
-  res.json(await q(`SELECT u.id, u.name, (u.photo IS NOT NULL) AS has_photo, u.photo_v, m.body AS last, m.created, (m.from_id=$1) AS mine
+  res.json(await q(`SELECT u.id, u.name, (u.photo IS NOT NULL) AS has_photo, u.photo_v, m.body AS last, m.img,
+    (u.last_seen > now() - interval '2 minutes') AS online, m.created, (m.from_id=$1) AS mine
     FROM swipes a JOIN swipes b ON a.from_id=b.to_id AND a.to_id=b.from_id JOIN users u ON u.id=a.to_id
-    LEFT JOIN LATERAL (SELECT body, created, from_id FROM messages
+    LEFT JOIN LATERAL (SELECT body, (image IS NOT NULL) AS img, created, from_id FROM messages
       WHERE (from_id=$1 AND to_id=u.id) OR (from_id=u.id AND to_id=$1) ORDER BY id DESC LIMIT 1) m ON true
     WHERE a.from_id=$1 AND a.liked AND b.liked AND NOT ${BLOCKED.replace(/\$2/g, 'u.id')}
     ORDER BY m.created DESC NULLS LAST, u.name`, [req.user.id]));
@@ -125,21 +133,57 @@ const canChat = async (me, o) => o && (await q(`SELECT ${MATCH} AND NOT ${BLOCKE
 app.get('/api/messages/:id', auth, wrap(async (req, res) => {
   const o = +req.params.id, me = req.user.id;
   if (!(await canChat(me, o))) return res.status(403).json({ error: 'Not allowed.' });
-  res.json((await q(`SELECT id, from_id, body FROM messages WHERE (from_id=$1 AND to_id=$2) OR (from_id=$2 AND to_id=$1)
-    ORDER BY id DESC LIMIT 200`, [me, o])).reverse());
+  await q('UPDATE messages SET read_at=now() WHERE from_id=$2 AND to_id=$1 AND read_at IS NULL', [me, o]);
+  const messages = (await q(`SELECT m.id, m.from_id, m.body, m.read_at, (m.image IS NOT NULL) AS has_image,
+      COALESCE((SELECT json_agg(json_build_object('e', r.emoji, 'u', r.user_id)) FROM message_reactions r WHERE r.message_id=m.id), '[]') AS reactions
+    FROM messages m WHERE (m.from_id=$1 AND m.to_id=$2) OR (m.from_id=$2 AND m.to_id=$1) ORDER BY m.id DESC LIMIT 200`, [me, o])).reverse();
+  const [u] = await q(`SELECT last_seen, (last_seen > now() - interval '2 minutes') AS online FROM users WHERE id=$1`, [o]);
+  res.json({ messages, online: !!u.online, last_seen: u.last_seen, typing: Date.now() - (typing.get(o + ':' + me) || 0) < 4000 });
 }));
 
 app.post('/api/messages/:id', rateLimit({ windowMs: 60000, max: 40 }), auth, wrap(async (req, res) => {
-  const o = +req.params.id, me = req.user.id, body = clean(req.body.body, 1000);
+  const o = +req.params.id, me = req.user.id, body = clean(req.body.body, 1000), image = req.body.image ? jpegFrom(req.body.image) : null;
+  if (req.body.image && !image) return res.status(400).json({ error: 'That photo couldn\u2019t be used.' });
   if (!(await canChat(me, o))) return res.status(403).json({ error: 'Not allowed.' });
-  if (!body) return res.status(400).json({ error: 'Write something first.' });
-  await q('INSERT INTO messages(from_id,to_id,body) VALUES($1,$2,$3)', [me, o, body]);
+  if (!body && !image) return res.status(400).json({ error: 'Write something first.' });
+  await q('INSERT INTO messages(from_id,to_id,body,image) VALUES($1,$2,$3,$4)', [me, o, body, image]);
   res.json({ ok: true });
 }));
 
 app.post('/api/block', auth, wrap(async (req, res) => {
   await q('INSERT INTO blocks(by_id,target,reason) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',
     [req.user.id, +req.body.target, clean(req.body.reason, 300)]);
+  res.json({ ok: true });
+}));
+
+const typing = new Map();
+const jpegFrom = s => {
+  const m = /^data:image\/jpeg;base64,([A-Za-z0-9+/=]+)$/.exec(String(s || '')), b = m && Buffer.from(m[1], 'base64');
+  return b && b.length > 100 && b.length < 700 * 1024 && b[0] === 0xFF && b[1] === 0xD8 && b[2] === 0xFF ? b : null;
+};
+
+app.post('/api/typing/:id', auth, wrap(async (req, res) => {
+  const o = +req.params.id;
+  if (await canChat(req.user.id, o)) typing.set(req.user.id + ':' + o, Date.now());
+  res.sendStatus(204);
+}));
+
+app.get('/api/message-image/:id', auth, wrap(async (req, res) => {
+  const me = req.user.id, [m] = await q('SELECT image, from_id, to_id FROM messages WHERE id=$1 AND image IS NOT NULL', [+req.params.id]);
+  if (!m || (m.from_id !== me && m.to_id !== me) || !(await canChat(me, m.from_id === me ? m.to_id : m.from_id))) return res.sendStatus(404);
+  res.set({ 'Content-Type': 'image/jpeg', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=86400' });
+  res.send(m.image);
+}));
+
+const EMOJI = ['❤️', '😂', '👍', '😮', '😢', '🔥'];
+app.post('/api/message/:id/react', auth, wrap(async (req, res) => {
+  const mid = +req.params.id, me = req.user.id, e = String(req.body.emoji || '');
+  if (!EMOJI.includes(e)) return res.status(400).json({ error: 'Unknown reaction.' });
+  const [m] = await q('SELECT from_id, to_id FROM messages WHERE id=$1', [mid]);
+  if (!m || (m.from_id !== me && m.to_id !== me)) return res.sendStatus(404);
+  if (!(await canChat(me, m.from_id === me ? m.to_id : m.from_id))) return res.status(403).json({ error: 'Not allowed.' });
+  const d = await q('DELETE FROM message_reactions WHERE message_id=$1 AND user_id=$2 AND emoji=$3 RETURNING 1', [mid, me, e]);
+  if (!d.length) await q('INSERT INTO message_reactions VALUES($1,$2,$3) ON CONFLICT (message_id,user_id) DO UPDATE SET emoji=$3', [mid, me, e]);
   res.json({ ok: true });
 }));
 

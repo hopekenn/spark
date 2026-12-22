@@ -47,6 +47,11 @@ button.go{background:var(--lime);color:var(--ink);box-shadow:0 0 24px #C6FF3D55}
 .dot.sm{width:36px;height:36px;font-size:.9rem;flex:none}.lk.liked{color:var(--pink);border-color:var(--pink)}button.sm2{padding:6px 12px;font-weight:500}
 .ov{position:fixed;inset:0;background:rgba(8,6,20,.94);z-index:50;display:grid;place-items:center;padding:16px;cursor:pointer}
 .sv{width:min(420px,100%)}.sv img{width:100%;max-height:72vh;object-fit:contain;border-radius:16px;margin:12px 0}
+.dot.on{box-shadow:0 0 0 3px var(--panel),0 0 0 5px var(--lime)}
+.mw{display:flex;flex-direction:column;align-items:flex-start;gap:3px;max-width:85%}.mw.me{align-self:flex-end;align-items:flex-end}.mw .b{max-width:100%;cursor:pointer}
+.mi{display:block;max-width:100%;max-height:240px;border-radius:12px;margin-bottom:4px}
+.rx{font-size:.85rem;background:var(--panel);border:1px solid var(--line);border-radius:99px;padding:0 8px}
+.pk{display:flex;gap:4px;flex-wrap:wrap}.pk button{padding:4px 8px;box-shadow:none}
 .hide{display:none}
 @media(max-width:760px){.hero{grid-template-columns:1fr;padding-top:10px}.stage{display:none}}
 </style></head><body><div class="wrap" id="root"></div>
@@ -164,24 +169,41 @@ function when(t){const d=new Date(t),n=new Date();
 
 async function chats(){
   const list=await api('chats'),v=$('#v');
-  v.innerHTML=list.length?list.map(u=>`<div class="card item" data-id="${u.id}"><div class="dot">${pic(u)}</div>
-   <div style="min-width:0"><b>${esc(u.name)}</b><br><span class="muted prev">${u.last?(u.mine?'You: ':'')+esc(u.last):'New match. Say hi!'}</span></div>
+  v.innerHTML=list.length?list.map(u=>`<div class="card item" data-id="${u.id}"><div class="dot${u.online?' on':''}">${pic(u)}</div>
+   <div style="min-width:0"><b>${esc(u.name)}</b><br><span class="muted prev">${u.last||u.img?(u.mine?'You: ':'')+(u.last?esc(u.last):'Photo'):'New match. Say hi!'}</span></div>
    <span class="when">${u.created?when(u.created):''}</span></div>`).join('')
    :'<div class="card"><h2>No chats yet</h2><p class="muted">Match with someone and your conversations will show up here.</p></div>';
   v.querySelectorAll('.item').forEach(el=>el.onclick=()=>chat(list.find(u=>u.id==el.dataset.id),'chats'));
 }
 
 async function chat(u,from='matches'){
-  $('#v').innerHTML=`<div class="row sp"><button class="ghost" id="bk">Back</button><b>${esc(u.name)}</b><button class="ghost" id="bl">Block</button></div>
-  <div class="card"><div class="msgs" id="ms"></div><div class="row"><input id="t" maxlength="1000" placeholder="Say hi"><button id="s">Send</button></div></div>`;
-  const load=async()=>{try{const m=await api('messages/'+u.id),box=$('#ms');if(!box)return;
-    const end=box.scrollTop+box.clientHeight>=box.scrollHeight-40;
-    box.innerHTML=m.map(x=>`<div class="b ${x.from_id==me.id?'me':''}">${esc(x.body)}</div>`).join('');if(end)box.scrollTop=box.scrollHeight}catch{}};
-  await load();$('#ms').scrollTop=1e9;poll=setInterval(load,3000);
-  const send=async()=>{const t=$('#t').value.trim();if(!t)return;$('#t').value='';try{await api('messages/'+u.id,'POST',{body:t});load()}catch(e){alert(e.message)}};
+  let pick=null,lastT=0,data={messages:[],online:false};
+  const EM=['❤️','😂','👍','😮','😢','🔥'];
+  $('#v').innerHTML=`<div class="row sp"><button class="ghost" id="bk">Back</button><div style="text-align:center"><b>${esc(u.name)}</b><br><small class="muted" id="st">&nbsp;</small></div><button class="ghost" id="bl">Block</button></div>
+  <div class="card"><div class="msgs" id="ms"></div><input id="cf" type="file" accept="image/*" hidden>
+  <div class="row"><button class="ghost" id="ci" type="button" aria-label="Send a photo">📷</button><input id="t" maxlength="1000" placeholder="Say hi"><button id="s">Send</button></div><p class="err" id="ce"></p></div>`;
+  const ago2=t=>{const a=ago(t);return a==='now'?'just now':a+' ago'};
+  const draw=()=>{const box=$('#ms');if(!box)return;const end=box.scrollTop+box.clientHeight>=box.scrollHeight-40;
+    $('#st').textContent=data.typing?'typing…':data.online?'Online':data.last_seen?'Last seen '+ago2(data.last_seen):'\u00a0';
+    const mine=data.messages.filter(x=>x.from_id==me.id),lastMine=mine.length?mine[mine.length-1].id:0;
+    box.innerHTML=data.messages.map(m=>{const me_=m.from_id==me.id,rs={};m.reactions.forEach(r=>rs[r.e]=(rs[r.e]||0)+1);
+      return `<div class="mw ${me_?'me':''}"><div class="b ${me_?'me':''}" data-m="${m.id}">${m.has_image?`<img class="mi" alt="Photo" src="/api/message-image/${m.id}">`:''}${esc(m.body)}</div>
+      ${Object.keys(rs).length?`<div class="rx">${Object.entries(rs).map(([e,n])=>e+(n>1?' '+n:'')).join(' ')}</div>`:''}
+      ${pick===m.id?`<div class="pk">${EM.map(e=>`<button type="button" class="ghost" data-e="${e}" data-m="${m.id}">${e}</button>`).join('')}</div>`:''}
+      ${me_&&m.id===lastMine?`<small class="muted">${m.read_at?'Seen':'Sent'}</small>`:''}</div>`}).join('');
+    box.querySelectorAll('.b').forEach(el=>el.onclick=()=>{pick=pick==el.dataset.m?null:+el.dataset.m;draw()});
+    box.querySelectorAll('[data-e]').forEach(el=>el.onclick=async()=>{try{await api('message/'+el.dataset.m+'/react','POST',{emoji:el.dataset.e})}catch{}pick=null;load()});
+    if(end)box.scrollTop=box.scrollHeight};
+  const load=async()=>{try{data=await api('messages/'+u.id);draw()}catch{}};
+  await load();$('#ms').scrollTop=1e9;poll=setInterval(load,2000);
+  const send=async()=>{const t=$('#t').value.trim();if(!t)return;$('#t').value='';try{await api('messages/'+u.id,'POST',{body:t});load()}catch(e){$('#ce').textContent=e.message}};
   $('#s').onclick=send;$('#t').onkeydown=e=>{if(e.key==='Enter')send()};
+  $('#t').oninput=()=>{if(Date.now()-lastT>2000){lastT=Date.now();api('typing/'+u.id,'POST').catch(()=>{})}};
+  $('#ci').onclick=()=>$('#cf').click();
+  $('#cf').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;$('#ce').textContent='';
+    try{await api('messages/'+u.id,'POST',{image:await shrink(f)});load()}catch(er){$('#ce').textContent=er.message}};
   $('#bk').onclick=()=>go(from);
-  $('#bl').onclick=async()=>{if(confirm(`Block ${u.name}? You won’t see each other again.`)){await api('block','POST',{target:u.id});go(from)}};
+  $('#bl').onclick=async()=>{if(confirm(`Block ${u.name}? You won\u2019t see each other again.`)){await api('block','POST',{target:u.id});go(from)}};
 }
 
 function profile(){
