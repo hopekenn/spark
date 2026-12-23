@@ -12,6 +12,9 @@ const DOMAINS = (process.env.ALLOWED_DOMAINS || '').split(',').map(s => s.trim()
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 const q = async (text, params) => (await pool.query(text, params)).rows;
 const clean = (s, n) => String(s ?? '').trim().slice(0, n);
+const isLocked = u => u.status === 'banned' || (u.status === 'suspended' && (!u.suspended_until || new Date(u.suspended_until) > new Date()));
+const blockMsg = u => u.status === 'banned' ? 'This account has been banned.'
+  : `This account is suspended until ${u.suspended_until ? new Date(u.suspended_until).toDateString() : 'further notice'}.`;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users(
@@ -37,7 +40,14 @@ ALTER TABLE posts ADD COLUMN IF NOT EXISTS edited_at TIMESTAMPTZ;
 CREATE TABLE IF NOT EXISTS comments(id SERIAL PRIMARY KEY, post_id INT REFERENCES posts(id) ON DELETE CASCADE, user_id INT NOT NULL,
   body TEXT NOT NULL, created TIMESTAMPTZ DEFAULT now());
 CREATE TABLE IF NOT EXISTS saves(post_id INT REFERENCES posts(id) ON DELETE CASCADE, user_id INT, created TIMESTAMPTZ DEFAULT now(),
-  PRIMARY KEY(post_id, user_id));`;
+  PRIMARY KEY(post_id, user_id));
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS suspended_until TIMESTAMPTZ;
+ALTER TABLE blocks ADD COLUMN IF NOT EXISTS resolved BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE post_reports ADD COLUMN IF NOT EXISTS resolved BOOLEAN NOT NULL DEFAULT false;
+CREATE TABLE IF NOT EXISTS admin_log(id SERIAL PRIMARY KEY, admin_id INT, action TEXT, target_user INT, target_post INT, note TEXT DEFAULT '',
+  created TIMESTAMPTZ DEFAULT now());`;
 
 const PUB = `id, name, gender, course, bio, date_part('year', age(dob))::int AS age, (photo IS NOT NULL) AS has_photo, photo_v`;
 const wrap = fn => (req, res) => fn(req, res).catch(e => { console.error(e); res.status(500).json({ error: 'Something went wrong.' }); });
@@ -52,6 +62,10 @@ async function auth(req, res, next) {
     const { id } = jwt.verify(req.cookies.t, SECRET);
     const [u] = await q(`SELECT *, ${PUB} FROM users WHERE id=$1`, [id]);
     if (!u) throw 0;
+    if (u.status === 'suspended' && u.suspended_until && new Date(u.suspended_until) <= new Date()) {
+      await q(`UPDATE users SET status='active', suspended_until=NULL WHERE id=$1`, [id]); u.status = 'active';
+    }
+    if (u.status !== 'active') return res.status(403).json({ error: blockMsg(u) });
     q(`UPDATE users SET last_seen=now() WHERE id=$1 AND (last_seen IS NULL OR last_seen < now() - interval '30 seconds')`, [id]).catch(() => {});
     req.user = u; next();
   } catch { res.status(401).json({ error: 'Not signed in' }); }
@@ -78,16 +92,17 @@ app.post('/api/signup', limiter, wrap(async (req, res) => {
 }));
 
 app.post('/api/login', limiter, wrap(async (req, res) => {
-  const [u] = await q('SELECT id, pass FROM users WHERE email=$1', [clean(req.body.email, 120).toLowerCase()]);
+  const [u] = await q('SELECT id, pass, status, suspended_until FROM users WHERE email=$1', [clean(req.body.email, 120).toLowerCase()]);
   if (!u || !bcrypt.compareSync(req.body.password || '', u.pass)) return res.status(400).json({ error: 'Wrong email or password.' });
+  if (isLocked(u)) return res.status(403).json({ error: blockMsg(u) });
   setCookie(res, u.id); res.json({ ok: true });
 }));
 
 app.post('/api/logout', (req, res) => { res.clearCookie('t'); res.json({ ok: true }); });
 
 app.get('/api/me', auth, (req, res) => {
-  const { id, name, gender, course, bio, age, looking_for, has_photo, photo_v } = req.user;
-  res.json({ id, name, gender, course, bio, age, looking_for, has_photo, photo_v });
+  const { id, name, gender, course, bio, age, looking_for, has_photo, photo_v, is_admin } = req.user;
+  res.json({ id, name, gender, course, bio, age, looking_for, has_photo, photo_v, is_admin });
 });
 
 app.put('/api/me', auth, wrap(async (req, res) => {
@@ -101,7 +116,7 @@ app.put('/api/me', auth, wrap(async (req, res) => {
 
 app.get('/api/discover', auth, wrap(async (req, res) => {
   const me = req.user;
-  res.json(await q(`SELECT ${PUB} FROM users u WHERE id<>$1 AND gender<>''
+  res.json(await q(`SELECT ${PUB} FROM users u WHERE status='active' AND id<>$1 AND gender<>''
     AND ($2='any' OR gender=$2) AND looking_for IN ('any',$3)
     AND NOT EXISTS(SELECT 1 FROM swipes s WHERE s.from_id=$1 AND s.to_id=u.id)
     AND NOT ${BLOCKED.replace(/\$2/g, 'u.id')}
@@ -118,7 +133,7 @@ app.post('/api/swipe', auth, wrap(async (req, res) => {
 
 app.get('/api/matches', auth, wrap(async (req, res) => {
   res.json(await q(`SELECT u.id, u.name, u.course, date_part('year', age(u.dob))::int AS age, (u.photo IS NOT NULL) AS has_photo, u.photo_v
-    FROM swipes a JOIN swipes b ON a.from_id=b.to_id AND a.to_id=b.from_id JOIN users u ON u.id=a.to_id
+    FROM swipes a JOIN swipes b ON a.from_id=b.to_id AND a.to_id=b.from_id JOIN users u ON u.id=a.to_id AND u.status='active'
     WHERE a.from_id=$1 AND a.liked AND b.liked
     AND NOT ${BLOCKED.replace(/\$2/g, 'u.id')} ORDER BY u.name`, [req.user.id]));
 }));
@@ -126,7 +141,7 @@ app.get('/api/matches', auth, wrap(async (req, res) => {
 app.get('/api/chats', auth, wrap(async (req, res) => {
   res.json(await q(`SELECT u.id, u.name, (u.photo IS NOT NULL) AS has_photo, u.photo_v, m.body AS last, m.img,
     (u.last_seen > now() - interval '2 minutes') AS online, m.created, (m.from_id=$1) AS mine
-    FROM swipes a JOIN swipes b ON a.from_id=b.to_id AND a.to_id=b.from_id JOIN users u ON u.id=a.to_id
+    FROM swipes a JOIN swipes b ON a.from_id=b.to_id AND a.to_id=b.from_id JOIN users u ON u.id=a.to_id AND u.status='active'
     LEFT JOIN LATERAL (SELECT body, (image IS NOT NULL) AS img, created, from_id FROM messages
       WHERE (from_id=$1 AND to_id=u.id) OR (from_id=u.id AND to_id=$1) ORDER BY id DESC LIMIT 1) m ON true
     WHERE a.from_id=$1 AND a.liked AND b.liked AND NOT ${BLOCKED.replace(/\$2/g, 'u.id')}
@@ -198,7 +213,7 @@ const POSTQ = `SELECT p.id, p.user_id, p.caption, p.created, (p.image IS NOT NUL
   EXISTS(SELECT 1 FROM likes l WHERE l.post_id=p.id AND l.user_id=$1) AS liked,
   (SELECT COUNT(*)::int FROM comments c WHERE c.post_id=p.id) AS comments,
   EXISTS(SELECT 1 FROM saves s WHERE s.post_id=p.id AND s.user_id=$1) AS saved, p.edited_at
-  FROM posts p JOIN users u ON u.id=p.user_id
+  FROM posts p JOIN users u ON u.id=p.user_id AND u.status='active'
   WHERE p.is_story=$2 AND NOT EXISTS(SELECT 1 FROM blocks WHERE (by_id=$1 AND target=p.user_id) OR (by_id=p.user_id AND target=$1))
   AND NOT EXISTS(SELECT 1 FROM post_reports r WHERE r.post_id=p.id AND r.by_id=$1)`;
 const postLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 30 });
@@ -277,7 +292,7 @@ app.get('/api/posts/:id/comments', auth, wrap(async (req, res) => {
   if (!(await visible(req.user.id, +req.params.id))) return res.sendStatus(404);
   res.json(await q(`SELECT c.id, c.user_id, c.body, c.created, u.name, (u.photo IS NOT NULL) AS has_photo, u.photo_v,
       (c.user_id=$1 OR p.user_id=$1) AS can_delete
-    FROM comments c JOIN users u ON u.id=c.user_id JOIN posts p ON p.id=c.post_id
+    FROM comments c JOIN users u ON u.id=c.user_id AND u.status='active' JOIN posts p ON p.id=c.post_id
     WHERE c.post_id=$2 AND NOT EXISTS(SELECT 1 FROM blocks WHERE (by_id=$1 AND target=c.user_id) OR (by_id=c.user_id AND target=$1))
     ORDER BY c.id LIMIT 200`, [req.user.id, +req.params.id]));
 }));
@@ -293,6 +308,85 @@ app.post('/api/posts/:id/comments', rateLimit({ windowMs: 60000, max: 20 }), aut
 app.delete('/api/comments/:id', auth, wrap(async (req, res) => {
   await q('DELETE FROM comments c USING posts p WHERE c.id=$1 AND p.id=c.post_id AND (c.user_id=$2 OR p.user_id=$2)', [+req.params.id, req.user.id]);
   res.json({ ok: true });
+}));
+
+const admin = [auth, (req, res, next) => (req.user.is_admin ? next() : res.sendStatus(403))];
+const logAct = (adminId, action, user, post, note = '') =>
+  q('INSERT INTO admin_log(admin_id,action,target_user,target_post,note) VALUES($1,$2,$3,$4,$5)', [adminId, action, user, post, note]);
+
+app.get('/api/admin/stats', ...admin, wrap(async (req, res) => {
+  const [s] = await q(`SELECT
+    (SELECT COUNT(*)::int FROM users) AS users,
+    (SELECT COUNT(*)::int FROM users WHERE created > now() - interval '7 days') AS new_users,
+    (SELECT COUNT(*)::int FROM users WHERE last_seen > now() - interval '24 hours') AS active_today,
+    (SELECT COUNT(*)::int FROM users WHERE status='suspended') AS suspended,
+    (SELECT COUNT(*)::int FROM users WHERE status='banned') AS banned,
+    (SELECT COUNT(*)::int FROM posts WHERE NOT is_story) AS posts,
+    (SELECT COUNT(*)::int FROM posts WHERE is_story AND created > now() - interval '24 hours') AS stories,
+    (SELECT COUNT(*)::int FROM comments) AS comments,
+    (SELECT COUNT(*)::int FROM messages) AS messages,
+    (SELECT COUNT(*)::int FROM swipes a JOIN swipes b ON a.from_id=b.to_id AND a.to_id=b.from_id
+      WHERE a.liked AND b.liked AND a.from_id<a.to_id) AS matches,
+    (SELECT COUNT(*)::int FROM blocks WHERE reason<>'' AND NOT resolved) + (SELECT COUNT(*)::int FROM post_reports WHERE NOT resolved) AS open_reports`);
+  res.json(s);
+}));
+
+app.get('/api/admin/users', ...admin, wrap(async (req, res) => {
+  res.json(await q(`SELECT u.id, u.name, u.email, u.status, u.suspended_until, u.is_admin, u.created, u.last_seen,
+      (SELECT COUNT(*)::int FROM blocks b WHERE b.target=u.id AND b.reason<>'')
+      + (SELECT COUNT(*)::int FROM post_reports r JOIN posts p ON p.id=r.post_id WHERE p.user_id=u.id) AS reports
+    FROM users u WHERE $1='' OR u.name ILIKE '%'||$1||'%' OR u.email ILIKE '%'||$1||'%' ORDER BY u.created DESC LIMIT 50`,
+    [clean(req.query.search, 60)]));
+}));
+
+app.post('/api/admin/users/:id/status', ...admin, wrap(async (req, res) => {
+  const id = +req.params.id, st = req.body.status, days = Math.min(365, Math.max(1, +req.body.days || 7));
+  if (!['active', 'suspended', 'banned'].includes(st)) return res.status(400).json({ error: 'Invalid status.' });
+  const [t] = await q('SELECT is_admin FROM users WHERE id=$1', [id]);
+  if (!t) return res.sendStatus(404);
+  if (t.is_admin || id === req.user.id) return res.status(400).json({ error: 'You can\u2019t change an admin account.' });
+  await q(`UPDATE users SET status=$1, suspended_until = CASE WHEN $1='suspended' THEN now() + ($2 || ' days')::interval ELSE NULL END WHERE id=$3`,
+    [st, String(days), id]);
+  await logAct(req.user.id, st === 'active' ? 'restore' : st === 'banned' ? 'ban' : 'suspend', id, null, st === 'suspended' ? days + ' days' : '');
+  res.json({ ok: true });
+}));
+
+app.get('/api/admin/reports', ...admin, wrap(async (req, res) => {
+  const users = await q(`SELECT b.by_id, b.target AS target_id, b.reason, b.created, ru.name AS reporter, tu.name AS target_name, tu.status AS target_status
+    FROM blocks b JOIN users ru ON ru.id=b.by_id JOIN users tu ON tu.id=b.target
+    WHERE b.reason<>'' AND NOT b.resolved ORDER BY b.created DESC LIMIT 100`);
+  const posts = await q(`SELECT r.post_id, r.by_id, r.reason, r.created, ru.name AS reporter, p.caption, (p.image IS NOT NULL) AS has_image,
+      p.is_story, p.user_id AS author_id, au.name AS author_name, au.status AS author_status
+    FROM post_reports r JOIN posts p ON p.id=r.post_id JOIN users ru ON ru.id=r.by_id JOIN users au ON au.id=p.user_id
+    WHERE NOT r.resolved ORDER BY r.created DESC LIMIT 100`);
+  res.json({ users, posts });
+}));
+
+app.post('/api/admin/reports/user', ...admin, wrap(async (req, res) => {
+  await q('UPDATE blocks SET resolved=true WHERE by_id=$1 AND target=$2', [+req.body.by_id, +req.body.target]);
+  await logAct(req.user.id, 'dismiss_user_report', +req.body.target, null); res.json({ ok: true });
+}));
+
+app.post('/api/admin/reports/post/:id/dismiss', ...admin, wrap(async (req, res) => {
+  await q('UPDATE post_reports SET resolved=true WHERE post_id=$1', [+req.params.id]);
+  await logAct(req.user.id, 'dismiss_post_report', null, +req.params.id); res.json({ ok: true });
+}));
+
+app.get('/api/admin/posts', ...admin, wrap(async (req, res) => res.json(await q(
+  `SELECT p.id, p.user_id, p.caption, p.created, p.is_story, (p.image IS NOT NULL) AS has_image, u.name
+   FROM posts p JOIN users u ON u.id=p.user_id ORDER BY p.id DESC LIMIT 40`))));
+
+app.delete('/api/admin/posts/:id', ...admin, wrap(async (req, res) => {
+  const [p] = await q('DELETE FROM posts WHERE id=$1 RETURNING user_id', [+req.params.id]);
+  if (p) await logAct(req.user.id, 'remove_post', p.user_id, +req.params.id);
+  res.json({ ok: true });
+}));
+
+app.get('/api/admin/post-image/:id', ...admin, wrap(async (req, res) => {
+  const [p] = await q('SELECT image FROM posts WHERE id=$1 AND image IS NOT NULL', [+req.params.id]);
+  if (!p) return res.sendStatus(404);
+  res.set({ 'Content-Type': 'image/jpeg', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=3600' });
+  res.send(p.image);
 }));
 
 const purge = () => q(`DELETE FROM posts WHERE is_story AND created < now() - interval '24 hours'`).catch(console.error);

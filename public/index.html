@@ -53,6 +53,7 @@ button.go{background:var(--lime);color:var(--ink);box-shadow:0 0 24px #C6FF3D55}
 .rx{font-size:.85rem;background:var(--panel);border:1px solid var(--line);border-radius:99px;padding:0 8px}
 .pk{display:flex;gap:4px;flex-wrap:wrap}.pk button{padding:4px 8px;box-shadow:none}
 .cm{margin-top:10px;border-top:1px solid var(--line);padding-top:6px}.cm input{margin:0}.cap{overflow-wrap:anywhere;white-space:pre-wrap}
+.sg{display:grid;grid-template-columns:1fr 1fr;gap:10px}.sg .card{margin:0}.sg .name{font-size:2rem}
 .hide{display:none}
 @media(max-width:760px){.hero{grid-template-columns:1fr;padding-top:10px}.stage{display:none}}
 </style></head><body><div class="wrap" id="root"></div>
@@ -87,7 +88,7 @@ function shell(active){
   <div class="tabs">${[['discover','Discover'],['feed','Feed'],['matches','Matches'],['chats','Chats'],['profile','Me']].map(([k,l])=>`<button class="${k==active?'on':''}" data-k="${k}">${l}</button>`).join('')}</div></div><div id="v"></div></div>`;
   root.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>go(b.dataset.k));
 }
-function go(k){clearInterval(poll);shell(k);({discover,feed,matches,chats,profile})[k]()}
+function go(k){clearInterval(poll);shell(k);({discover,feed,matches,chats,profile,admin})[k]()}
 
 async function discover(){
   const v=$('#v');
@@ -207,6 +208,65 @@ async function feed(){
   wirePosts(v,feed,false);
 }
 
+let atab='stats';
+async function admin(){
+  const v=$('#v');
+  v.innerHTML=`<div class="row sp"><button class="ghost" id="bk">Back</button><b>Admin</b><span></span></div>
+   <div class="tabs" id="at" style="margin:10px 0;flex-wrap:wrap">${[['stats','Stats'],['reports','Reports'],['users','Users'],['posts','Posts']].map(([k,l])=>`<button data-k="${k}" type="button">${l}</button>`).join('')}</div><div id="av"></div>`;
+  $('#bk').onclick=()=>go('profile');
+  const tabs=[...document.querySelectorAll('#at button')];
+  const open=k=>{atab=k;tabs.forEach(b=>b.classList.toggle('on',b.dataset.k==k));({stats:aStats,reports:aReports,users:aUsers,posts:aPosts})[k]()};
+  tabs.forEach(b=>b.onclick=()=>open(b.dataset.k));open(atab);
+}
+const adminAct=async b=>{const d=b.dataset,a=d.a;
+  if(a==='rmpost'){if(!confirm('Remove this post permanently?'))return;await api('admin/posts/'+d.p,'DELETE')}
+  else if(a==='dispost')await api('admin/reports/post/'+d.p+'/dismiss','POST')
+  else if(a==='disuser')await api('admin/reports/user','POST',{by_id:+d.b,target:+d.u})
+  else if(a==='susp'){const days=prompt('Suspend for how many days?','7');if(!days)return;await api('admin/users/'+d.u+'/status','POST',{status:'suspended',days:+days})}
+  else if(a==='ban'){if(!confirm('Ban this account permanently?'))return;await api('admin/users/'+d.u+'/status','POST',{status:'banned'})}
+  else if(a==='restore')await api('admin/users/'+d.u+'/status','POST',{status:'active'})};
+const wireAdmin=el=>el.onclick=async e=>{const b=e.target.closest('button[data-a]');if(!b)return;
+  try{await adminAct(b);admin()}catch(er){alert(er.message)}};
+const uActs=(id,st)=>st==='active'?`<button class="ghost sm2" data-a="susp" data-u="${id}" type="button">Suspend</button><button class="ghost sm2" data-a="ban" data-u="${id}" type="button">Ban</button>`
+  :`<button class="ghost sm2" data-a="restore" data-u="${id}" type="button">Restore</button>`;
+
+async function aStats(){
+  const s=await api('admin/stats'),L={users:'Registered users',new_users:'New this week',active_today:'Active today',suspended:'Suspended',banned:'Banned',posts:'Posts',stories:'Live stories',comments:'Comments',messages:'Messages',matches:'Matches',open_reports:'Open reports'};
+  $('#av').innerHTML=`<div class="sg">${Object.keys(L).map(k=>`<div class="card"><div class="name">${s[k]}</div><small class="muted">${L[k]}</small></div>`).join('')}</div>`;
+}
+
+async function aReports(){
+  const {users,posts}=await api('admin/reports'),av=$('#av');
+  av.innerHTML=`<h2 style="font-size:1.2rem;margin:8px 0">Post reports (${posts.length})</h2>`+
+   (posts.map(r=>`<div class="card"><small class="muted">${esc(r.reporter)} reported ${esc(r.author_name)}’s ${r.is_story?'story':'post'} · ${ago(r.created)}</small>
+    <p><b>Reason:</b> ${esc(r.reason)||'<i>none given</i>'}</p>${r.caption?`<p class="cap">${esc(r.caption)}</p>`:''}
+    ${r.has_image?`<img class="pimg" loading="lazy" alt="Reported photo" src="/api/admin/post-image/${r.post_id}">`:''}
+    <div class="row" style="flex-wrap:wrap"><button class="sm2" data-a="rmpost" data-p="${r.post_id}" type="button">Remove post</button>
+    <button class="ghost sm2" data-a="dispost" data-p="${r.post_id}" type="button">Dismiss</button>${r.author_status==='active'?uActs(r.author_id,'active'):'<small class="muted">Author '+r.author_status+'</small>'}</div></div>`).join('')||'<p class="muted">No open post reports.</p>')+
+   `<h2 style="font-size:1.2rem;margin:16px 0 8px">User reports (${users.length})</h2>`+
+   (users.map(r=>`<div class="card"><small class="muted">${esc(r.reporter)} reported ${esc(r.target_name)} · ${ago(r.created)}</small>
+    <p><b>Reason:</b> ${esc(r.reason)}</p><div class="row" style="flex-wrap:wrap"><button class="ghost sm2" data-a="disuser" data-b="${r.by_id}" data-u="${r.target_id}" type="button">Dismiss</button>
+    ${r.target_status==='active'?uActs(r.target_id,'active'):'<small class="muted">User '+r.target_status+'</small>'}</div></div>`).join('')||'<p class="muted">No open user reports.</p>');
+  wireAdmin(av);
+}
+
+async function aUsers(){
+  const av=$('#av');av.innerHTML=`<div class="row"><input id="q" placeholder="Search name or email" aria-label="Search users" style="margin:0"><button id="qs" type="button">Search</button></div><div id="ul"></div>`;
+  const load=async()=>{const list=await api('admin/users?search='+encodeURIComponent($('#q').value));
+    $('#ul').innerHTML=list.map(u=>`<div class="card"><b>${esc(u.name)}</b> ${u.is_admin?'<span class="pill">admin</span> ':''}<small class="muted">${esc(u.email)}</small><br>
+     <small class="muted">${u.status}${u.status==='suspended'&&u.suspended_until?' until '+new Date(u.suspended_until).toLocaleDateString():''} · ${u.reports} reports · joined ${new Date(u.created).toLocaleDateString()}</small>
+     ${u.is_admin?'':`<div class="row" style="flex-wrap:wrap;margin-top:8px">${uActs(u.id,u.status)}</div>`}</div>`).join('')||'<p class="muted">No users found.</p>'};
+  $('#qs').onclick=load;$('#q').onkeydown=e=>{if(e.key==='Enter')load()};wireAdmin(av);load();
+}
+
+async function aPosts(){
+  const list=await api('admin/posts'),av=$('#av');
+  av.innerHTML=list.map(p=>`<div class="card"><small class="muted">${esc(p.name)} · ${p.is_story?'story':'post'} · ${ago(p.created)}</small>
+   ${p.caption?`<p class="cap">${esc(p.caption)}</p>`:''}${p.has_image?`<img class="pimg" loading="lazy" alt="Photo" src="/api/admin/post-image/${p.id}">`:''}
+   <button class="sm2" data-a="rmpost" data-p="${p.id}" type="button">Remove</button></div>`).join('')||'<p class="muted">No posts yet.</p>';
+  wireAdmin(av);
+}
+
 function when(t){const d=new Date(t),n=new Date();
   return d.toDateString()===n.toDateString()?d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}):d.toLocaleDateString([],{month:'short',day:'numeric'})}
 
@@ -258,7 +318,7 @@ function profile(){
   <label>I want to meet</label><select id="l">${o('any','Anyone',me.looking_for)}${o('man','Men',me.looking_for)}${o('woman','Women',me.looking_for)}${o('nonbinary','Non-binary people',me.looking_for)}</select>
   <label>Course</label><input id="c" value="${esc(me.course)}" maxlength="80">
   <label>Bio</label><textarea id="b" rows="3" maxlength="300">${esc(me.bio)}</textarea>
-  <p class="err ok" id="m"></p><div class="row sp"><button class="go" id="sv">Save</button><button class="ghost" id="lo">Log out</button></div></div>`;
+  <p class="err ok" id="m"></p><div class="row sp"><button class="go" id="sv">Save</button>${me.is_admin?'<button class="ghost" id="adm">Admin</button>':''}<button class="ghost" id="lo">Log out</button></div></div>`;
   const renderPhoto=()=>{
     $('#pp').innerHTML=`<div class="dot">${pic(me,'Your photo')}</div><div><input id="up" type="file" accept="image/*" hidden>
       <button class="ghost" id="pick" type="button">${me.has_photo?'Change photo':'Add photo'}</button>${me.has_photo?' <button class="ghost" id="rm" type="button">Remove</button>':''}</div>`;
@@ -276,9 +336,10 @@ function profile(){
   renderPhoto();
   $('#sv').onclick=async()=>{try{await api('me','PUT',{name:$('#n').value,gender:$('#g').value,looking_for:$('#l').value,course:$('#c').value,bio:$('#b').value});
     me=await api('me');queue=[];$('#m').textContent='Saved'}catch(e){$('#m').className='err';$('#m').textContent=e.message}};
+  if($('#adm'))$('#adm').onclick=()=>go('admin');
   $('#lo').onclick=async()=>{await api('logout','POST');me=null;queue=[];landing('login')};
 }
 
-async function boot(){try{me=await api('me');go(me.gender?'discover':'profile')}catch{landing()}}
+async function boot(){try{me=await api('me');go(me.gender?'discover':'profile')}catch(e){landing();if(/suspended|banned/i.test(e.message))$('#m').textContent=e.message}}
 boot();
 </script></body></html>
