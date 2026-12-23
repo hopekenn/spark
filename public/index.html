@@ -54,6 +54,7 @@ button.go{background:var(--lime);color:var(--ink);box-shadow:0 0 24px #C6FF3D55}
 .pk{display:flex;gap:4px;flex-wrap:wrap}.pk button{padding:4px 8px;box-shadow:none}
 .cm{margin-top:10px;border-top:1px solid var(--line);padding-top:6px}.cm input{margin:0}.cap{overflow-wrap:anywhere;white-space:pre-wrap}
 .sg{display:grid;grid-template-columns:1fr 1fr;gap:10px}.sg .card{margin:0}.sg .name{font-size:2rem}
+.nav{margin-bottom:12px;overflow-x:auto}.nav button{flex:1}button.sm2.on{border-color:var(--lime);color:var(--lime)}
 .hide{display:none}
 @media(max-width:760px){.hero{grid-template-columns:1fr;padding-top:10px}.stage{display:none}}
 </style></head><body><div class="wrap" id="root"></div>
@@ -84,11 +85,12 @@ function landing(mode='signup'){
 }
 
 function shell(active){
-  root.innerHTML=`<div class="app"><div class="top"><span class="logo">spark<i>.</i></span>
-  <div class="tabs">${[['discover','Discover'],['feed','Feed'],['matches','Matches'],['chats','Chats'],['profile','Me']].map(([k,l])=>`<button class="${k==active?'on':''}" data-k="${k}">${l}</button>`).join('')}</div></div><div id="v"></div></div>`;
-  root.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>go(b.dataset.k));
+  root.innerHTML=`<div class="app"><div class="top"><span class="logo">spark<i>.</i></span><button class="ghost sm2 ${active=='search'?'on':''}" id="gs" type="button" aria-label="Search">🔍 Search</button></div>
+  <div class="tabs nav">${[['discover','Discover'],['feed','Feed'],['matches','Matches'],['chats','Chats'],['profile','Me']].map(([k,l])=>`<button class="${k==active?'on':''}" data-k="${k}">${l}</button>`).join('')}</div><div id="v"></div></div>`;
+  root.querySelectorAll('.nav button').forEach(b=>b.onclick=()=>go(b.dataset.k));
+  $('#gs').onclick=()=>go('search');
 }
-function go(k){clearInterval(poll);shell(k);({discover,feed,matches,chats,profile,admin})[k]()}
+function go(k){clearInterval(poll);shell(k);({discover,feed,matches,chats,profile,admin,search})[k]()}
 
 async function discover(){
   const v=$('#v');
@@ -265,6 +267,30 @@ async function aPosts(){
    ${p.caption?`<p class="cap">${esc(p.caption)}</p>`:''}${p.has_image?`<img class="pimg" loading="lazy" alt="Photo" src="/api/admin/post-image/${p.id}">`:''}
    <button class="sm2" data-a="rmpost" data-p="${p.id}" type="button">Remove</button></div>`).join('')||'<p class="muted">No posts yet.</p>';
   wireAdmin(av);
+}
+
+let lastQ='',stype='all',sseq=0;
+function search(){
+  const v=$('#v');
+  v.innerHTML=`<input id="sq" type="search" placeholder="Search students and posts" aria-label="Search" maxlength="60" value="${esc(lastQ)}">
+   <div class="tabs" id="sf" style="margin:2px 0 12px">${[['all','All'],['students','Students'],['posts','Posts']].map(([k,l])=>`<button data-k="${k}" type="button" class="${k==stype?'on':''}">${l}</button>`).join('')}</div><div id="sr"></div>`;
+  const run=async()=>{lastQ=$('#sq').value.trim();const r=$('#sr'),my=++sseq;
+    if(lastQ.length<2){r.innerHTML='<p class="muted">Type at least 2 letters to search.</p>';return}
+    let d;try{d=await api('search?q='+encodeURIComponent(lastQ)+'&type='+stype)}catch(e){r.innerHTML=`<p class="err">${esc(e.message)}</p>`;return}
+    if(my!==sseq)return;
+    const st=d.students.map(u=>`<div class="card"><div class="row"><div class="dot">${pic(u)}</div><div style="min-width:0"><b>${esc(u.name)}, ${u.age}</b><br><span class="muted">${esc(u.course)||'Student'}</span></div></div>
+      ${u.bio?`<p>${esc(u.bio)}</p>`:''}<div class="row" style="flex-wrap:wrap">${u.matched?`<button class="go sm2" data-chat="${u.id}" data-name="${esc(u.name)}" type="button">Message</button>`
+      :u.liked?'<small class="muted">You liked them</small>':`<button class="sm2" data-slike="${u.id}" data-name="${esc(u.name)}" type="button">♥ Like</button>`}</div></div>`).join('');
+    r.innerHTML=(st?`<h2 style="font-size:1.1rem;margin:8px 0">Students</h2>${st}`:'')+(d.posts.length?`<h2 style="font-size:1.1rem;margin:8px 0">Posts</h2>${d.posts.map(postCard).join('')}`:'')
+      ||`<div class="card"><h2>No results</h2><p class="muted">Nothing matched “${esc(lastQ)}”. Try a different name, course or word.</p></div>`;
+    wirePosts(r,run,false);
+    r.querySelectorAll('[data-chat]').forEach(b=>b.onclick=()=>chat({id:+b.dataset.chat,name:b.dataset.name},'search'));
+    r.querySelectorAll('[data-slike]').forEach(b=>b.onclick=async()=>{try{const x=await api('swipe','POST',{to:+b.dataset.slike,like:true});queue=[];
+      if(x.match)alert(`It’s a match with ${b.dataset.name}! Say hi in Chats.`);run()}catch(e){alert(e.message)}})};
+  let tm;$('#sq').oninput=()=>{clearTimeout(tm);tm=setTimeout(run,300)};
+  $('#sf').querySelectorAll('button').forEach(b=>b.onclick=()=>{stype=b.dataset.k;search()});
+  if(lastQ.length>=2)run();else $('#sr').innerHTML='<p class="muted">Search for students by name or course, or find posts by what they say.</p>';
+  $('#sq').focus();
 }
 
 function when(t){const d=new Date(t),n=new Date();

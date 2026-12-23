@@ -310,6 +310,19 @@ app.delete('/api/comments/:id', auth, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
+app.get('/api/search', rateLimit({ windowMs: 60000, max: 60 }), auth, wrap(async (req, res) => {
+  const term = clean(req.query.q, 60), type = req.query.type, me = req.user.id;
+  if (term.length < 2) return res.json({ students: [], posts: [] });
+  const like = '%' + term.replace(/[\\%_]/g, '\\$&') + '%';
+  const students = type === 'posts' ? [] : await q(`SELECT ${PUB},
+      EXISTS(SELECT 1 FROM swipes s WHERE s.from_id=$1 AND s.to_id=u.id AND s.liked) AS liked,
+      ${MATCH.replace(/\$2/g, 'u.id')} AS matched
+    FROM users u WHERE status='active' AND id<>$1 AND gender<>'' AND (name ILIKE $2 ESCAPE '\\' OR course ILIKE $2 ESCAPE '\\')
+    AND NOT ${BLOCKED.replace(/\$2/g, 'u.id')} ORDER BY name LIMIT 20`, [me, like]);
+  const posts = type === 'students' ? [] : await q(POSTQ + ` AND p.caption ILIKE $3 ESCAPE '\\' ORDER BY p.id DESC LIMIT 20`, [me, false, like]);
+  res.json({ students, posts });
+}));
+
 const admin = [auth, (req, res, next) => (req.user.is_admin ? next() : res.sendStatus(403))];
 const logAct = (adminId, action, user, post, note = '') =>
   q('INSERT INTO admin_log(admin_id,action,target_user,target_post,note) VALUES($1,$2,$3,$4,$5)', [adminId, action, user, post, note]);
