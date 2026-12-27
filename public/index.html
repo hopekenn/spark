@@ -55,6 +55,9 @@ button.go{background:var(--lime);color:var(--ink);box-shadow:0 0 24px #C6FF3D55}
 .cm{margin-top:10px;border-top:1px solid var(--line);padding-top:6px}.cm input{margin:0}.cap{overflow-wrap:anywhere;white-space:pre-wrap}
 .sg{display:grid;grid-template-columns:1fr 1fr;gap:10px}.sg .card{margin:0}.sg .name{font-size:2rem}
 .nav{margin-bottom:12px;overflow-x:auto}.nav button{flex:1}button.sm2.on{border-color:var(--lime);color:var(--lime)}
+.badge{background:var(--pink);color:#fff;border-radius:99px;font-size:.7rem;padding:1px 6px;margin-left:4px;display:none}
+.toast{position:fixed;left:50%;transform:translateX(-50%);bottom:20px;max-width:min(420px,92vw);background:var(--panel);border:2px solid var(--pink);border-radius:16px;padding:12px 16px;z-index:60;cursor:pointer;box-shadow:0 0 30px #FF2E9355}
+.nitem{width:100%;text-align:left;color:var(--txt);font-weight:400;box-shadow:none;padding:14px 16px;background:var(--panel)}.nitem.unread{border-color:var(--pink)}
 .hide{display:none}
 @media(max-width:760px){.hero{grid-template-columns:1fr;padding-top:10px}.stage{display:none}}
 </style></head><body><div class="wrap" id="root"></div>
@@ -85,12 +88,13 @@ function landing(mode='signup'){
 }
 
 function shell(active){
-  root.innerHTML=`<div class="app"><div class="top"><span class="logo">spark<i>.</i></span><button class="ghost sm2 ${active=='search'?'on':''}" id="gs" type="button" aria-label="Search">🔍 Search</button></div>
+  root.innerHTML=`<div class="app"><div class="top"><span class="logo">spark<i>.</i></span><span class="row"><button class="ghost sm2 ${active=='notifs'?'on':''}" id="bell" type="button" aria-label="Notifications">🔔<span class="badge" id="nb"></span></button><button class="ghost sm2 ${active=='search'?'on':''}" id="gs" type="button" aria-label="Search">🔍 Search</button></span></div>
   <div class="tabs nav">${[['discover','Discover'],['feed','Feed'],['matches','Matches'],['chats','Chats'],['profile','Me']].map(([k,l])=>`<button class="${k==active?'on':''}" data-k="${k}">${l}</button>`).join('')}</div><div id="v"></div></div>`;
   root.querySelectorAll('.nav button').forEach(b=>b.onclick=()=>go(b.dataset.k));
   $('#gs').onclick=()=>go('search');
+  $('#bell').onclick=()=>go('notifs');updateBadge();
 }
-function go(k){clearInterval(poll);shell(k);({discover,feed,matches,chats,profile,admin,search})[k]()}
+function go(k){clearInterval(poll);curChat=0;view=k;shell(k);({discover,feed,matches,chats,profile,admin,search,notifs})[k]()}
 
 async function discover(){
   const v=$('#v');
@@ -293,6 +297,37 @@ function search(){
   $('#sq').focus();
 }
 
+let unread=0,es=null,curChat=0,view='';
+const ntext=n=>({like:`${n.actor} liked your ${n.body||'post'}`,comment:`${n.actor} commented: “${n.body}”`,
+  message:n.cnt>1?`${n.actor} sent you ${n.cnt} messages`:`${n.actor}: ${n.body}`,match:`It’s a match with ${n.actor}!`}[n.type]||`${n.actor} sent you something`);
+function updateBadge(){const b=$('#nb');if(b){b.textContent=unread>9?'9+':unread;b.style.display=unread?'inline-block':'none'}
+  document.title=(unread?`(${unread}) `:'')+'Spark: dating for students'}
+function toast(n){document.querySelectorAll('.toast').forEach(x=>x.remove());
+  const t=document.createElement('div');t.className='toast';t.setAttribute('role','status');t.textContent=ntext(n);
+  t.onclick=()=>{t.remove();go('notifs')};document.body.appendChild(t);setTimeout(()=>t.remove(),4500)}
+async function startNotifs(){
+  if(es)return;
+  try{unread=(await api('notifications/count')).unread;updateBadge()}catch{}
+  es=new EventSource('/api/notifications/stream');
+  es.onmessage=ev=>{let d;try{d=JSON.parse(ev.data)}catch{return}
+    unread=d.unread;updateBadge();
+    if(d.latest&&!(d.latest.type==='message'&&curChat===d.latest.actor_id))toast(d.latest);
+    if(view==='notifs')notifs()};
+}
+async function openNotif(n){
+  if(!n.is_read)await api('notifications/'+n.id+'/read','POST').catch(()=>{});
+  if(n.type==='message'||n.type==='match')chat({id:n.actor_id,name:n.actor},'notifs');else go('feed');
+}
+async function notifs(){
+  const v=$('#v'),d=await api('notifications');unread=d.unread;updateBadge();
+  v.innerHTML=`<div class="row sp"><h2 style="font-size:1.4rem">Notifications</h2>${d.unread?'<button class="ghost sm2" id="ra" type="button">Mark all read</button>':''}</div>`+
+   (d.items.map((n,i)=>`<button class="card item nitem ${n.is_read?'':'unread'}" data-i="${i}" type="button"><div class="dot sm">${apic({user_id:n.actor_id,name:n.actor,has_photo:n.has_photo,photo_v:n.photo_v})}</div>
+    <div style="min-width:0;flex:1"><div>${esc(ntext(n))}</div><small class="muted">${ago(n.created)}</small></div></button>`).join('')
+    ||'<div class="card"><h2>Nothing yet</h2><p class="muted">Likes, comments, messages and matches will show up here.</p></div>');
+  v.querySelectorAll('.nitem').forEach(b=>b.onclick=()=>openNotif(d.items[+b.dataset.i]));
+  if($('#ra'))$('#ra').onclick=async()=>{await api('notifications/read-all','POST');notifs()};
+}
+
 function when(t){const d=new Date(t),n=new Date();
   return d.toDateString()===n.toDateString()?d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}):d.toLocaleDateString([],{month:'short',day:'numeric'})}
 
@@ -306,7 +341,7 @@ async function chats(){
 }
 
 async function chat(u,from='matches'){
-  let pick=null,lastT=0,data={messages:[],online:false};
+  let pick=null,lastT=0,data={messages:[],online:false};curChat=u.id;view='chat';
   const EM=['❤️','😂','👍','😮','😢','🔥'];
   $('#v').innerHTML=`<div class="row sp"><button class="ghost" id="bk">Back</button><div style="text-align:center"><b>${esc(u.name)}</b><br><small class="muted" id="st">&nbsp;</small></div><button class="ghost" id="bl">Block</button></div>
   <div class="card"><div class="msgs" id="ms"></div><input id="cf" type="file" accept="image/*" hidden>
@@ -363,9 +398,9 @@ function profile(){
   $('#sv').onclick=async()=>{try{await api('me','PUT',{name:$('#n').value,gender:$('#g').value,looking_for:$('#l').value,course:$('#c').value,bio:$('#b').value});
     me=await api('me');queue=[];$('#m').textContent='Saved'}catch(e){$('#m').className='err';$('#m').textContent=e.message}};
   if($('#adm'))$('#adm').onclick=()=>go('admin');
-  $('#lo').onclick=async()=>{await api('logout','POST');me=null;queue=[];landing('login')};
+  $('#lo').onclick=async()=>{if(es){es.close();es=null}unread=0;await api('logout','POST');me=null;queue=[];landing('login')};
 }
 
-async function boot(){try{me=await api('me');go(me.gender?'discover':'profile')}catch(e){landing();if(/suspended|banned/i.test(e.message))$('#m').textContent=e.message}}
+async function boot(){try{me=await api('me');go(me.gender?'discover':'profile');startNotifs()}catch(e){landing();if(/suspended|banned/i.test(e.message))$('#m').textContent=e.message}}
 boot();
 </script></body></html>

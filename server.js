@@ -47,7 +47,10 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS suspended_until TIMESTAMPTZ;
 ALTER TABLE blocks ADD COLUMN IF NOT EXISTS resolved BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE post_reports ADD COLUMN IF NOT EXISTS resolved BOOLEAN NOT NULL DEFAULT false;
 CREATE TABLE IF NOT EXISTS admin_log(id SERIAL PRIMARY KEY, admin_id INT, action TEXT, target_user INT, target_post INT, note TEXT DEFAULT '',
-  created TIMESTAMPTZ DEFAULT now());`;
+  created TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS notifications(id SERIAL PRIMARY KEY, user_id INT NOT NULL, actor_id INT NOT NULL, type TEXT NOT NULL, post_id INT,
+  body TEXT NOT NULL DEFAULT '', cnt INT NOT NULL DEFAULT 1, is_read BOOLEAN NOT NULL DEFAULT false, created TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS notifications_user ON notifications(user_id, is_read, created DESC);`;
 
 const PUB = `id, name, gender, course, bio, date_part('year', age(dob))::int AS age, (photo IS NOT NULL) AS has_photo, photo_v`;
 const wrap = fn => (req, res) => fn(req, res).catch(e => { console.error(e); res.status(500).json({ error: 'Something went wrong.' }); });
@@ -128,6 +131,7 @@ app.post('/api/swipe', auth, wrap(async (req, res) => {
   if (!to || to === me || !(await q('SELECT 1 FROM users WHERE id=$1', [to])).length) return res.status(400).json({ error: 'Unknown user.' });
   await q(`INSERT INTO swipes VALUES($1,$2,$3) ON CONFLICT (from_id,to_id) DO UPDATE SET liked=$3`, [me, to, like]);
   const [m] = like ? await q(`SELECT ${MATCH} AS m`, [me, to]) : [{ m: false }];
+  if (m.m) notify(to, me, 'match');
   res.json({ match: m.m });
 }));
 
@@ -154,6 +158,8 @@ app.get('/api/messages/:id', auth, wrap(async (req, res) => {
   const o = +req.params.id, me = req.user.id;
   if (!(await canChat(me, o))) return res.status(403).json({ error: 'Not allowed.' });
   await q('UPDATE messages SET read_at=now() WHERE from_id=$2 AND to_id=$1 AND read_at IS NULL', [me, o]);
+  const rd = await q(`UPDATE notifications SET is_read=true WHERE user_id=$1 AND actor_id=$2 AND type='message' AND NOT is_read RETURNING id`, [me, o]);
+  if (rd.length) push(me);
   const messages = (await q(`SELECT m.id, m.from_id, m.body, m.read_at, (m.image IS NOT NULL) AS has_image,
       COALESCE((SELECT json_agg(json_build_object('e', r.emoji, 'u', r.user_id)) FROM message_reactions r WHERE r.message_id=m.id), '[]') AS reactions
     FROM messages m WHERE (m.from_id=$1 AND m.to_id=$2) OR (m.from_id=$2 AND m.to_id=$1) ORDER BY m.id DESC LIMIT 200`, [me, o])).reverse();
@@ -167,6 +173,7 @@ app.post('/api/messages/:id', rateLimit({ windowMs: 60000, max: 40 }), auth, wra
   if (!(await canChat(me, o))) return res.status(403).json({ error: 'Not allowed.' });
   if (!body && !image) return res.status(400).json({ error: 'Write something first.' });
   await q('INSERT INTO messages(from_id,to_id,body,image) VALUES($1,$2,$3,$4)', [me, o, body, image]);
+  notify(o, me, 'message', { body: body ? body.slice(0, 80) : 'Photo' });
   res.json({ ok: true });
 }));
 
@@ -242,7 +249,11 @@ app.post('/api/posts/:id/like', auth, wrap(async (req, res) => {
     AND (p.user_id=$1 OR NOT EXISTS(SELECT 1 FROM blocks WHERE (by_id=$1 AND target=p.user_id) OR (by_id=p.user_id AND target=$1)))`, [me, id])).length)
     return res.sendStatus(404);
   const d = await q('DELETE FROM likes WHERE post_id=$1 AND user_id=$2 RETURNING 1', [id, me]);
-  if (!d.length) await q('INSERT INTO likes VALUES($1,$2)', [id, me]);
+  if (!d.length) {
+    await q('INSERT INTO likes VALUES($1,$2)', [id, me]);
+    const [po] = await q('SELECT user_id, is_story FROM posts WHERE id=$1', [id]);
+    if (po) notify(po.user_id, me, 'like', { post: id, body: po.is_story ? 'story' : 'post' });
+  }
   res.json({ liked: !d.length });
 }));
 
@@ -300,14 +311,80 @@ app.get('/api/posts/:id/comments', auth, wrap(async (req, res) => {
 app.post('/api/posts/:id/comments', rateLimit({ windowMs: 60000, max: 20 }), auth, wrap(async (req, res) => {
   const id = +req.params.id, body = clean(req.body.body, 300);
   if (!body) return res.status(400).json({ error: 'Write a comment first.' });
-  if (!(await visible(req.user.id, id))) return res.sendStatus(404);
+  const po = await visible(req.user.id, id);
+  if (!po) return res.sendStatus(404);
   await q('INSERT INTO comments(post_id,user_id,body) VALUES($1,$2,$3)', [id, req.user.id, body]);
+  notify(po.user_id, req.user.id, 'comment', { post: id, body: body.slice(0, 80) });
   res.json({ ok: true });
 }));
 
 app.delete('/api/comments/:id', auth, wrap(async (req, res) => {
   await q('DELETE FROM comments c USING posts p WHERE c.id=$1 AND p.id=c.post_id AND (c.user_id=$2 OR p.user_id=$2)', [+req.params.id, req.user.id]);
   res.json({ ok: true });
+}));
+
+const streams = new Map();
+const unreadCount = async id => (await q('SELECT COUNT(*)::int AS n FROM notifications WHERE user_id=$1 AND NOT is_read', [id]))[0].n;
+
+async function push(user, nid) {
+  const set = streams.get(user);
+  if (!set || !set.size) return;
+  const data = { unread: await unreadCount(user) };
+  if (nid) data.latest = (await q(`SELECT n.id, n.type, n.body, n.cnt, n.post_id, n.actor_id, u.name AS actor
+    FROM notifications n JOIN users u ON u.id=n.actor_id WHERE n.id=$1`, [nid]))[0];
+  const msg = `data: ${JSON.stringify(data)}\n\n`;
+  set.forEach(r => r.write(msg));
+}
+
+async function notify(user, actor, type, { post = null, body = '' } = {}) {
+  if (!user || user === actor) return;
+  try {
+    let n;
+    if (type === 'message')
+      [n] = await q(`UPDATE notifications SET body=$3, cnt=cnt+1, created=now() WHERE user_id=$1 AND actor_id=$2 AND type='message' AND NOT is_read RETURNING id`, [user, actor, body]);
+    else if (type === 'like' || type === 'match')
+      [n] = await q(`INSERT INTO notifications(user_id,actor_id,type,post_id,body) SELECT $1,$2,$3,$4,$5
+        WHERE NOT EXISTS(SELECT 1 FROM notifications WHERE user_id=$1 AND actor_id=$2 AND type=$3 AND post_id IS NOT DISTINCT FROM $4)
+        RETURNING id`, [user, actor, type, post, body]);
+    if (!n && type !== 'like' && type !== 'match')
+      [n] = await q('INSERT INTO notifications(user_id,actor_id,type,post_id,body) VALUES($1,$2,$3,$4,$5) RETURNING id', [user, actor, type, post, body]);
+    if (n) await push(user, n.id);
+  } catch (e) { console.error('notify failed', e.message); }
+}
+
+app.get('/api/notifications/stream', auth, (req, res) => {
+  res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+  res.flushHeaders();
+  const id = req.user.id;
+  if (!streams.has(id)) streams.set(id, new Set());
+  streams.get(id).add(res);
+  res.write('retry: 5000\n\n');
+  const hb = setInterval(() => res.write(': hb\n\n'), 25000);
+  req.on('close', () => {
+    clearInterval(hb);
+    const s = streams.get(id);
+    if (s) { s.delete(res); if (!s.size) streams.delete(id); }
+  });
+});
+
+app.get('/api/notifications/count', auth, wrap(async (req, res) => res.json({ unread: await unreadCount(req.user.id) })));
+
+app.get('/api/notifications', auth, wrap(async (req, res) => {
+  const items = await q(`SELECT n.id, n.type, n.body, n.cnt, n.post_id, n.actor_id, n.is_read, n.created, u.name AS actor,
+      (u.photo IS NOT NULL) AS has_photo, u.photo_v
+    FROM notifications n JOIN users u ON u.id=n.actor_id
+    WHERE n.user_id=$1 AND NOT ${BLOCKED.replace(/\$2/g, 'n.actor_id')} ORDER BY n.created DESC LIMIT 40`, [req.user.id]);
+  res.json({ items, unread: await unreadCount(req.user.id) });
+}));
+
+app.post('/api/notifications/read-all', auth, wrap(async (req, res) => {
+  await q('UPDATE notifications SET is_read=true WHERE user_id=$1 AND NOT is_read', [req.user.id]);
+  await push(req.user.id); res.json({ ok: true });
+}));
+
+app.post('/api/notifications/:id/read', auth, wrap(async (req, res) => {
+  await q('UPDATE notifications SET is_read=true WHERE id=$1 AND user_id=$2', [+req.params.id, req.user.id]);
+  await push(req.user.id); res.json({ ok: true });
 }));
 
 app.get('/api/search', rateLimit({ windowMs: 60000, max: 60 }), auth, wrap(async (req, res) => {
@@ -360,6 +437,7 @@ app.post('/api/admin/users/:id/status', ...admin, wrap(async (req, res) => {
   if (t.is_admin || id === req.user.id) return res.status(400).json({ error: 'You can\u2019t change an admin account.' });
   await q(`UPDATE users SET status=$1, suspended_until = CASE WHEN $1='suspended' THEN now() + ($2 || ' days')::interval ELSE NULL END WHERE id=$3`,
     [st, String(days), id]);
+  if (st !== 'active') (streams.get(id) || []).forEach(r => r.end());
   await logAct(req.user.id, st === 'active' ? 'restore' : st === 'banned' ? 'ban' : 'suspend', id, null, st === 'suspended' ? days + ' days' : '');
   res.json({ ok: true });
 }));
@@ -402,7 +480,10 @@ app.get('/api/admin/post-image/:id', ...admin, wrap(async (req, res) => {
   res.send(p.image);
 }));
 
-const purge = () => q(`DELETE FROM posts WHERE is_story AND created < now() - interval '24 hours'`).catch(console.error);
+const purge = () => {
+  q(`DELETE FROM posts WHERE is_story AND created < now() - interval '24 hours'`).catch(console.error);
+  q(`DELETE FROM notifications WHERE created < now() - interval '30 days'`).catch(console.error);
+};
 
 app.post('/api/photo', auth, express.raw({ type: 'image/jpeg', limit: '600kb' }), wrap(async (req, res) => {
   const b = req.body;
