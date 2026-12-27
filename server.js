@@ -50,7 +50,10 @@ CREATE TABLE IF NOT EXISTS admin_log(id SERIAL PRIMARY KEY, admin_id INT, action
   created TIMESTAMPTZ DEFAULT now());
 CREATE TABLE IF NOT EXISTS notifications(id SERIAL PRIMARY KEY, user_id INT NOT NULL, actor_id INT NOT NULL, type TEXT NOT NULL, post_id INT,
   body TEXT NOT NULL DEFAULT '', cnt INT NOT NULL DEFAULT 1, is_read BOOLEAN NOT NULL DEFAULT false, created TIMESTAMPTZ DEFAULT now());
-CREATE INDEX IF NOT EXISTS notifications_user ON notifications(user_id, is_read, created DESC);`;
+CREATE INDEX IF NOT EXISTS notifications_user ON notifications(user_id, is_read, created DESC);
+CREATE TABLE IF NOT EXISTS follows(follower_id INT NOT NULL, followee_id INT NOT NULL, created TIMESTAMPTZ DEFAULT now(),
+  PRIMARY KEY(follower_id, followee_id), CHECK (follower_id <> followee_id));
+CREATE INDEX IF NOT EXISTS follows_followee ON follows(followee_id);`;
 
 const PUB = `id, name, gender, course, bio, date_part('year', age(dob))::int AS age, (photo IS NOT NULL) AS has_photo, photo_v`;
 const wrap = fn => (req, res) => fn(req, res).catch(e => { console.error(e); res.status(500).json({ error: 'Something went wrong.' }); });
@@ -180,6 +183,7 @@ app.post('/api/messages/:id', rateLimit({ windowMs: 60000, max: 40 }), auth, wra
 app.post('/api/block', auth, wrap(async (req, res) => {
   await q('INSERT INTO blocks(by_id,target,reason) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',
     [req.user.id, +req.body.target, clean(req.body.reason, 300)]);
+  await q('DELETE FROM follows WHERE (follower_id=$1 AND followee_id=$2) OR (follower_id=$2 AND followee_id=$1)', [req.user.id, +req.body.target]);
   res.json({ ok: true });
 }));
 
@@ -225,9 +229,13 @@ const POSTQ = `SELECT p.id, p.user_id, p.caption, p.created, (p.image IS NOT NUL
   AND NOT EXISTS(SELECT 1 FROM post_reports r WHERE r.post_id=p.id AND r.by_id=$1)`;
 const postLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 30 });
 
-app.get('/api/feed', auth, wrap(async (req, res) => res.json(await q(POSTQ + ' ORDER BY p.id DESC LIMIT 30', [req.user.id, false]))));
+app.get('/api/feed', auth, wrap(async (req, res) => {
+  const following = req.query.scope === 'following';
+  res.json(await q(POSTQ + (following ? ` AND (p.user_id=$1 OR EXISTS(SELECT 1 FROM follows f WHERE f.follower_id=$1 AND f.followee_id=p.user_id))` : '')
+    + ' ORDER BY p.id DESC LIMIT 30', [req.user.id, false]));
+}));
 app.get('/api/stories', auth, wrap(async (req, res) => res.json(await q(
-  POSTQ + ` AND p.created > now() - interval '24 hours' ORDER BY (p.user_id=$1) DESC, p.user_id, p.id LIMIT 100`, [req.user.id, true]))));
+  POSTQ + ` AND p.created > now() - interval '24 hours' ORDER BY (p.user_id=$1) DESC, EXISTS(SELECT 1 FROM follows f WHERE f.follower_id=$1 AND f.followee_id=p.user_id) DESC, p.user_id, p.id LIMIT 100`, [req.user.id, true]))));
 
 app.post('/api/posts', auth, postLimiter, wrap(async (req, res) => {
   const caption = clean(req.body.caption, 300), story = !!req.body.story;
@@ -323,6 +331,47 @@ app.delete('/api/comments/:id', auth, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
+app.post('/api/follow/:id', auth, wrap(async (req, res) => {
+  const id = +req.params.id, me = req.user.id;
+  if (!id || id === me) return res.status(400).json({ error: 'You can\u2019t follow yourself.' });
+  const [t] = await q(`SELECT 1 AS ok FROM users u WHERE id=$2 AND status='active' AND NOT ${BLOCKED.replace(/\$2/g, 'u.id')}`, [me, id]);
+  if (!t) return res.sendStatus(404);
+  const ins = await q('INSERT INTO follows(follower_id,followee_id) VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING 1', [me, id]);
+  if (ins.length) notify(id, me, 'follow');
+  res.json({ following: true });
+}));
+
+app.delete('/api/follow/:id', auth, wrap(async (req, res) => {
+  await q('DELETE FROM follows WHERE follower_id=$1 AND followee_id=$2', [req.user.id, +req.params.id]);
+  res.json({ following: false });
+}));
+
+app.get('/api/users/:id', auth, wrap(async (req, res) => {
+  const [u] = await q(`SELECT ${PUB},
+      (SELECT COUNT(*)::int FROM follows f JOIN users x ON x.id=f.follower_id AND x.status='active' WHERE f.followee_id=u.id) AS followers,
+      (SELECT COUNT(*)::int FROM follows f JOIN users x ON x.id=f.followee_id AND x.status='active' WHERE f.follower_id=u.id) AS following,
+      (SELECT COUNT(*)::int FROM posts p WHERE p.user_id=u.id AND NOT p.is_story) AS posts,
+      EXISTS(SELECT 1 FROM follows WHERE follower_id=$1 AND followee_id=u.id) AS i_follow,
+      EXISTS(SELECT 1 FROM follows WHERE follower_id=u.id AND followee_id=$1) AS follows_me,
+      ${MATCH.replace(/\$2/g, 'u.id')} AS matched
+    FROM users u WHERE id=$2 AND status='active' AND NOT ${BLOCKED.replace(/\$2/g, 'u.id')}`, [req.user.id, +req.params.id]);
+  if (!u) return res.sendStatus(404);
+  res.json(u);
+}));
+
+const followList = kind => wrap(async (req, res) => {
+  const [a, b] = kind === 'followers' ? ['follower_id', 'followee_id'] : ['followee_id', 'follower_id'];
+  res.json(await q(`SELECT u.id, u.name, u.course, date_part('year', age(u.dob))::int AS age, (u.photo IS NOT NULL) AS has_photo, u.photo_v,
+      EXISTS(SELECT 1 FROM follows x WHERE x.follower_id=$1 AND x.followee_id=u.id) AS i_follow
+    FROM follows f JOIN users u ON u.id=f.${a} AND u.status='active'
+    WHERE f.${b}=$2 AND NOT ${BLOCKED.replace(/\$2/g, 'u.id')} ORDER BY f.created DESC LIMIT 100`, [req.user.id, +req.params.id]));
+});
+app.get('/api/users/:id/followers', auth, followList('followers'));
+app.get('/api/users/:id/following', auth, followList('following'));
+
+app.get('/api/users/:id/posts', auth, wrap(async (req, res) => res.json(await q(
+  POSTQ + ' AND p.user_id=$3 ORDER BY p.id DESC LIMIT 30', [req.user.id, false, +req.params.id]))));
+
 const streams = new Map();
 const unreadCount = async id => (await q('SELECT COUNT(*)::int AS n FROM notifications WHERE user_id=$1 AND NOT is_read', [id]))[0].n;
 
@@ -342,11 +391,11 @@ async function notify(user, actor, type, { post = null, body = '' } = {}) {
     let n;
     if (type === 'message')
       [n] = await q(`UPDATE notifications SET body=$3, cnt=cnt+1, created=now() WHERE user_id=$1 AND actor_id=$2 AND type='message' AND NOT is_read RETURNING id`, [user, actor, body]);
-    else if (type === 'like' || type === 'match')
+    else if (type === 'like' || type === 'match' || type === 'follow')
       [n] = await q(`INSERT INTO notifications(user_id,actor_id,type,post_id,body) SELECT $1,$2,$3,$4,$5
         WHERE NOT EXISTS(SELECT 1 FROM notifications WHERE user_id=$1 AND actor_id=$2 AND type=$3 AND post_id IS NOT DISTINCT FROM $4)
         RETURNING id`, [user, actor, type, post, body]);
-    if (!n && type !== 'like' && type !== 'match')
+    if (!n && type !== 'like' && type !== 'match' && type !== 'follow')
       [n] = await q('INSERT INTO notifications(user_id,actor_id,type,post_id,body) VALUES($1,$2,$3,$4,$5) RETURNING id', [user, actor, type, post, body]);
     if (n) await push(user, n.id);
   } catch (e) { console.error('notify failed', e.message); }

@@ -58,6 +58,7 @@ button.go{background:var(--lime);color:var(--ink);box-shadow:0 0 24px #C6FF3D55}
 .badge{background:var(--pink);color:#fff;border-radius:99px;font-size:.7rem;padding:1px 6px;margin-left:4px;display:none}
 .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:20px;max-width:min(420px,92vw);background:var(--panel);border:2px solid var(--pink);border-radius:16px;padding:12px 16px;z-index:60;cursor:pointer;box-shadow:0 0 30px #FF2E9355}
 .nitem{width:100%;text-align:left;color:var(--txt);font-weight:400;box-shadow:none;padding:14px 16px;background:var(--panel)}.nitem.unread{border-color:var(--pink)}
+.lnk{background:none;box-shadow:none;padding:0;color:var(--txt);font-weight:700;gap:10px;text-align:left}
 .hide{display:none}
 @media(max-width:760px){.hero{grid-template-columns:1fr;padding-top:10px}.stage{display:none}}
 </style></head><body><div class="wrap" id="root"></div>
@@ -127,7 +128,7 @@ async function shrink(f,max=1080){
   c.width=Math.round(b.width*k);c.height=Math.round(b.height*k);c.getContext('2d').drawImage(b,0,0,c.width,c.height);
   return c.toDataURL('image/jpeg',.8)}
 
-const postCard=p=>`<div class="card post"><div class="row"><span class="dot sm">${apic(p)}</span><b>${esc(p.name)}</b><span class="when">${ago(p.created)}${p.edited_at?' · edited':''}</span></div>
+const postCard=p=>`<div class="card post"><div class="row"><button class="lnk row" data-prof="${p.user_id}" type="button"><span class="dot sm">${apic(p)}</span><b>${esc(p.name)}</b></button><span class="when">${ago(p.created)}${p.edited_at?' · edited':''}</span></div>
   <p class="cap ${p.caption?'':'hide'}">${esc(p.caption)}</p>${p.has_image?`<img class="pimg" loading="lazy" alt="Post photo" src="/api/post-image/${p.id}">`:''}
   <div class="row sp" style="flex-wrap:wrap"><span class="row"><button class="ghost lk ${p.liked?'liked':''}" data-like="${p.id}" data-liked="${p.liked?1:0}" data-n="${p.likes}" type="button">${p.liked?'♥':'♡'} ${p.likes}</button>
   <button class="ghost sm2" data-cm="${p.id}" type="button" aria-label="Comments">💬 ${p.comments}</button>
@@ -165,6 +166,7 @@ async function loadComments(pid,box,btn){
 }
 
 function wirePosts(v,refresh,inSaved){
+  v.querySelectorAll('[data-prof]').forEach(b=>b.onclick=()=>{const k=view;openProfile(+b.dataset.prof,()=>go(k))});
   v.querySelectorAll('[data-like]').forEach(b=>b.onclick=async()=>{
     const r=await api('posts/'+b.dataset.like+'/like','POST'),n=+b.dataset.n+(r.liked?1:0)-(b.dataset.liked==='1'?1:0);
     b.dataset.liked=r.liked?'1':'0';b.dataset.n=n;b.textContent=(r.liked?'♥ ':'♡ ')+n;b.classList.toggle('liked',r.liked)});
@@ -191,7 +193,9 @@ async function saved(){
 
 async function feed(){
   const v=$('#v');v.innerHTML='<p class="muted">Loading\u2026</p>';
-  const [posts,stories]=await Promise.all([api('feed'),api('stories')]);
+  const stories=await api('stories');let posts;
+  if(fscope===null){posts=await api('feed?scope=following');fscope=posts.some(p=>!p.mine)?'following':'everyone';if(fscope==='everyone')posts=await api('feed')}
+  else posts=await api('feed'+(fscope==='following'?'?scope=following':''));
   const authors=[...new Map(stories.map(s=>[s.user_id,s])).values()];
   v.innerHTML=`<div class="stories"><button class="st add" id="addst" type="button"><span class="dot">+</span><small>Your story</small></button>
    ${authors.map(a=>`<button class="st" data-u="${a.user_id}" type="button"><span class="dot ring">${apic(a)}</span><small>${a.mine?'You':esc(a.name)}</small></button>`).join('')}</div>
@@ -199,8 +203,8 @@ async function feed(){
    <div class="card"><textarea id="cap" rows="2" maxlength="300" placeholder="What\u2019s happening on campus?"></textarea>
    <img id="pv" class="pimg hide" alt="Photo preview"><p class="err" id="fe"></p>
    <div class="row sp"><span><input id="pf" type="file" accept="image/*" hidden><button class="ghost" id="pk" type="button">Add photo</button></span><button class="go" id="pb">Post</button></div></div>
-   <div class="row sp" style="margin:6px 0"><b>Campus feed</b><button class="ghost sm2" id="svd" type="button">Saved posts</button></div>
-   ${posts.map(postCard).join('')||'<div class="card"><h2>No posts yet</h2><p class="muted">Be the first to post something.</p></div>'}`;
+   <div class="row sp" style="margin:6px 0"><div class="tabs" id="fs">${[['following','Following'],['everyone','Everyone']].map(([k,l])=>`<button data-k="${k}" type="button" class="${k==fscope?'on':''}">${l}</button>`).join('')}</div><button class="ghost sm2" id="svd" type="button">Saved posts</button></div>
+   ${posts.map(postCard).join('')||`<div class="card"><h2>No posts yet</h2><p class="muted">${fscope==='following'?'Follow people from Search or from their posts to fill this feed.':'Be the first to post something.'}</p></div>`}`;
   let img=null;
   $('#pk').onclick=()=>$('#pf').click();
   $('#pf').onchange=async e=>{const f=e.target.files[0];if(!f)return;
@@ -210,6 +214,7 @@ async function feed(){
   $('#stf').onchange=async e=>{const f=e.target.files[0];if(!f)return;
     try{await api('posts','POST',{story:true,image:await shrink(f)});feed()}catch(er){alert(er.message)}};
   $('#svd').onclick=saved;
+  $('#fs').querySelectorAll('button').forEach(b=>b.onclick=()=>{fscope=b.dataset.k;feed()});
   v.querySelectorAll('.st[data-u]').forEach(b=>b.onclick=()=>viewStories(stories,stories.findIndex(s=>s.user_id==b.dataset.u)));
   wirePosts(v,feed,false);
 }
@@ -273,6 +278,7 @@ async function aPosts(){
   wireAdmin(av);
 }
 
+let fscope=null;
 let lastQ='',stype='all',sseq=0;
 function search(){
   const v=$('#v');
@@ -282,7 +288,7 @@ function search(){
     if(lastQ.length<2){r.innerHTML='<p class="muted">Type at least 2 letters to search.</p>';return}
     let d;try{d=await api('search?q='+encodeURIComponent(lastQ)+'&type='+stype)}catch(e){r.innerHTML=`<p class="err">${esc(e.message)}</p>`;return}
     if(my!==sseq)return;
-    const st=d.students.map(u=>`<div class="card"><div class="row"><div class="dot">${pic(u)}</div><div style="min-width:0"><b>${esc(u.name)}, ${u.age}</b><br><span class="muted">${esc(u.course)||'Student'}</span></div></div>
+    const st=d.students.map(u=>`<div class="card"><button class="lnk row" data-prof="${u.id}" type="button"><div class="dot">${pic(u)}</div><div style="min-width:0"><b>${esc(u.name)}, ${u.age}</b><br><span class="muted" style="font-weight:400">${esc(u.course)||'Student'}</span></div></button>
       ${u.bio?`<p>${esc(u.bio)}</p>`:''}<div class="row" style="flex-wrap:wrap">${u.matched?`<button class="go sm2" data-chat="${u.id}" data-name="${esc(u.name)}" type="button">Message</button>`
       :u.liked?'<small class="muted">You liked them</small>':`<button class="sm2" data-slike="${u.id}" data-name="${esc(u.name)}" type="button">♥ Like</button>`}</div></div>`).join('');
     r.innerHTML=(st?`<h2 style="font-size:1.1rem;margin:8px 0">Students</h2>${st}`:'')+(d.posts.length?`<h2 style="font-size:1.1rem;margin:8px 0">Posts</h2>${d.posts.map(postCard).join('')}`:'')
@@ -299,7 +305,7 @@ function search(){
 
 let unread=0,es=null,curChat=0,view='';
 const ntext=n=>({like:`${n.actor} liked your ${n.body||'post'}`,comment:`${n.actor} commented: “${n.body}”`,
-  message:n.cnt>1?`${n.actor} sent you ${n.cnt} messages`:`${n.actor}: ${n.body}`,match:`It’s a match with ${n.actor}!`}[n.type]||`${n.actor} sent you something`);
+  message:n.cnt>1?`${n.actor} sent you ${n.cnt} messages`:`${n.actor}: ${n.body}`,match:`It’s a match with ${n.actor}!`,follow:`${n.actor} started following you`}[n.type]||`${n.actor} sent you something`);
 function updateBadge(){const b=$('#nb');if(b){b.textContent=unread>9?'9+':unread;b.style.display=unread?'inline-block':'none'}
   document.title=(unread?`(${unread}) `:'')+'Spark: dating for students'}
 function toast(n){document.querySelectorAll('.toast').forEach(x=>x.remove());
@@ -316,7 +322,8 @@ async function startNotifs(){
 }
 async function openNotif(n){
   if(!n.is_read)await api('notifications/'+n.id+'/read','POST').catch(()=>{});
-  if(n.type==='message'||n.type==='match')chat({id:n.actor_id,name:n.actor},'notifs');else go('feed');
+  if(n.type==='follow')openProfile(n.actor_id,()=>go('notifs'));
+  else if(n.type==='message'||n.type==='match')chat({id:n.actor_id,name:n.actor},'notifs');else go('feed');
 }
 async function notifs(){
   const v=$('#v'),d=await api('notifications');unread=d.unread;updateBadge();
@@ -326,6 +333,38 @@ async function notifs(){
     ||'<div class="card"><h2>Nothing yet</h2><p class="muted">Likes, comments, messages and matches will show up here.</p></div>');
   v.querySelectorAll('.nitem').forEach(b=>b.onclick=()=>openNotif(d.items[+b.dataset.i]));
   if($('#ra'))$('#ra').onclick=async()=>{await api('notifications/read-all','POST');notifs()};
+}
+
+async function openProfile(id,back){
+  clearInterval(poll);curChat=0;view='user';
+  const v=$('#v');v.innerHTML='<p class="muted">Loading\u2026</p>';
+  let u;try{u=await api('users/'+id)}catch(e){v.innerHTML=`<button class="ghost" id="bk" type="button">Back</button><p class="err">${esc(e.message)}</p>`;$('#bk').onclick=back;return}
+  const posts=await api('users/'+id+'/posts').catch(()=>[]),mine=u.id===me.id;
+  v.innerHTML=`<div class="row sp"><button class="ghost" id="bk" type="button">Back</button><span></span></div>
+   <div class="card"><div class="big">${pic(u,u.name)}</div><div class="name">${esc(u.name)}, ${u.age}</div><p class="muted">${esc(u.course)||'Student'}</p>${u.bio?`<p>${esc(u.bio)}</p>`:''}
+   <div class="row" style="margin:8px 0"><button class="ghost sm2" id="fr" type="button"><b>${u.followers}</b> followers</button><button class="ghost sm2" id="fg" type="button"><b>${u.following}</b> following</button><span class="muted">${u.posts} posts</span></div>
+   <div class="row" style="flex-wrap:wrap">${mine?'':`<button class="${u.i_follow?'ghost':''}" id="fb" type="button">${u.i_follow?'Following':u.follows_me?'Follow back':'Follow'}</button>${u.matched?'<button class="go" id="msg" type="button">Message</button>':''}`}</div></div>
+   ${posts.map(postCard).join('')||'<div class="card"><p class="muted">No posts yet.</p></div>'}`;
+  const again=()=>openProfile(id,back);
+  $('#bk').onclick=back;
+  $('#fr').onclick=()=>userList(id,'followers',again);$('#fg').onclick=()=>userList(id,'following',again);
+  if($('#fb'))$('#fb').onclick=async()=>{try{await api('follow/'+id,u.i_follow?'DELETE':'POST');again()}catch(e){alert(e.message)}};
+  if($('#msg'))$('#msg').onclick=()=>chat({id:u.id,name:u.name},again);
+  wirePosts(v,again,false);
+}
+
+async function userList(id,kind,back){
+  clearInterval(poll);view='user';
+  const v=$('#v'),list=await api('users/'+id+'/'+kind);
+  v.innerHTML=`<div class="row sp"><button class="ghost" id="bk" type="button">Back</button><b>${kind==='followers'?'Followers':'Following'}</b><span></span></div>`+
+   (list.map(u=>`<div class="card row sp"><button class="lnk row" data-prof="${u.id}" type="button"><span class="dot">${pic(u)}</span><span><b>${esc(u.name)}, ${u.age}</b><br><span class="muted" style="font-weight:400">${esc(u.course)}</span></span></button>
+    ${u.id===me.id?'':`<button class="${u.i_follow?'ghost':''} sm2" data-fol="${u.id}" data-on="${u.i_follow?1:0}" type="button">${u.i_follow?'Following':'Follow'}</button>`}</div>`).join('')
+    ||'<div class="card"><p class="muted">No one here yet.</p></div>');
+  $('#bk').onclick=back;
+  v.querySelectorAll('[data-prof]').forEach(b=>b.onclick=()=>openProfile(+b.dataset.prof,()=>userList(id,kind,back)));
+  v.querySelectorAll('[data-fol]').forEach(b=>b.onclick=async()=>{const on=b.dataset.on==='1';
+    try{await api('follow/'+b.dataset.fol,on?'DELETE':'POST')}catch(e){return alert(e.message)}
+    b.dataset.on=on?0:1;b.textContent=on?'Follow':'Following';b.classList.toggle('ghost',!on)});
 }
 
 function when(t){const d=new Date(t),n=new Date();
@@ -366,14 +405,14 @@ async function chat(u,from='matches'){
   $('#ci').onclick=()=>$('#cf').click();
   $('#cf').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;$('#ce').textContent='';
     try{await api('messages/'+u.id,'POST',{image:await shrink(f)});load()}catch(er){$('#ce').textContent=er.message}};
-  $('#bk').onclick=()=>go(from);
-  $('#bl').onclick=async()=>{if(confirm(`Block ${u.name}? You won\u2019t see each other again.`)){await api('block','POST',{target:u.id});go(from)}};
+  const leave=()=>typeof from==='function'?from():go(from);$('#bk').onclick=leave;
+  $('#bl').onclick=async()=>{if(confirm(`Block ${u.name}? You won\u2019t see each other again.`)){await api('block','POST',{target:u.id});leave()}};
 }
 
 function profile(){
   const o=(v,l,c)=>`<option value="${v}" ${c==v?'selected':''}>${l}</option>`;
   $('#v').innerHTML=`<div class="card"><h2 style="font-size:1.6rem">Your profile</h2>
-  <div class="pp" id="pp"></div><p class="err" id="pe"></p>
+  <div class="pp" id="pp"></div><p class="err" id="pe"></p><div class="row" id="fc"></div>
   <label>Name</label><input id="n" value="${esc(me.name)}" maxlength="40">
   <label>I am</label><select id="g">${o('','Choose…',me.gender)}${o('man','A man',me.gender)}${o('woman','A woman',me.gender)}${o('nonbinary','Non-binary',me.gender)}</select>
   <label>I want to meet</label><select id="l">${o('any','Anyone',me.looking_for)}${o('man','Men',me.looking_for)}${o('woman','Women',me.looking_for)}${o('nonbinary','Non-binary people',me.looking_for)}</select>
@@ -395,6 +434,9 @@ function profile(){
     if($('#rm'))$('#rm').onclick=async()=>{await api('photo','DELETE');me=await api('me');queue=[];renderPhoto()};
   };
   renderPhoto();
+  api('users/'+me.id).then(d=>{const f=$('#fc');if(!f)return;
+    f.innerHTML=`<button class="ghost sm2" id="f1" type="button"><b>${d.followers}</b> followers</button><button class="ghost sm2" id="f2" type="button"><b>${d.following}</b> following</button>`;
+    $('#f1').onclick=()=>userList(me.id,'followers',()=>go('profile'));$('#f2').onclick=()=>userList(me.id,'following',()=>go('profile'))}).catch(()=>{});
   $('#sv').onclick=async()=>{try{await api('me','PUT',{name:$('#n').value,gender:$('#g').value,looking_for:$('#l').value,course:$('#c').value,bio:$('#b').value});
     me=await api('me');queue=[];$('#m').textContent='Saved'}catch(e){$('#m').className='err';$('#m').textContent=e.message}};
   if($('#adm'))$('#adm').onclick=()=>go('admin');
