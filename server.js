@@ -1,4 +1,6 @@
 require('dotenv').config();
+const fs = require('fs');
+const path = require('path');
 const express = require('express');
 const { Pool } = require('pg');
 const bcrypt = require('bcryptjs');
@@ -53,7 +55,14 @@ CREATE TABLE IF NOT EXISTS notifications(id SERIAL PRIMARY KEY, user_id INT NOT 
 CREATE INDEX IF NOT EXISTS notifications_user ON notifications(user_id, is_read, created DESC);
 CREATE TABLE IF NOT EXISTS follows(follower_id INT NOT NULL, followee_id INT NOT NULL, created TIMESTAMPTZ DEFAULT now(),
   PRIMARY KEY(follower_id, followee_id), CHECK (follower_id <> followee_id));
-CREATE INDEX IF NOT EXISTS follows_followee ON follows(followee_id);`;
+CREATE INDEX IF NOT EXISTS follows_followee ON follows(followee_id);
+CREATE TABLE IF NOT EXISTS reels(id SERIAL PRIMARY KEY, user_id INT NOT NULL, caption TEXT NOT NULL DEFAULT '', s3_key TEXT NOT NULL, mime TEXT,
+  size INT, duration REAL, status TEXT NOT NULL DEFAULT 'pending', shares INT NOT NULL DEFAULT 0, created TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS reel_likes(reel_id INT REFERENCES reels(id) ON DELETE CASCADE, user_id INT, PRIMARY KEY(reel_id, user_id));
+CREATE TABLE IF NOT EXISTS reel_comments(id SERIAL PRIMARY KEY, reel_id INT REFERENCES reels(id) ON DELETE CASCADE, user_id INT NOT NULL,
+  body TEXT NOT NULL, created TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS reel_reports(reel_id INT REFERENCES reels(id) ON DELETE CASCADE, by_id INT, reason TEXT DEFAULT '',
+  resolved BOOLEAN NOT NULL DEFAULT false, created TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(reel_id, by_id));`;
 
 const PUB = `id, name, gender, course, bio, date_part('year', age(dob))::int AS age, (photo IS NOT NULL) AS has_photo, photo_v`;
 const wrap = fn => (req, res) => fn(req, res).catch(e => { console.error(e); res.status(500).json({ error: 'Something went wrong.' }); });
@@ -331,6 +340,25 @@ app.delete('/api/comments/:id', auth, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
+app.get('/api/suggestions', auth, wrap(async (req, res) => {
+  const rows = await q(`SELECT u.id, u.name, u.course, date_part('year', age(u.dob))::int AS age, (u.photo IS NOT NULL) AS has_photo, u.photo_v,
+      fm.follows_me, mu.mutual, (u.course<>'' AND lower(u.course)=lower($2)) AS same_course,
+      (fm.follows_me::int*3 + mu.mutual*2 + (u.course<>'' AND lower(u.course)=lower($2))::int*2
+        + COALESCE((u.last_seen > now() - interval '7 days')::int, 0)) AS score
+    FROM users u
+    CROSS JOIN LATERAL (SELECT EXISTS(SELECT 1 FROM follows WHERE follower_id=u.id AND followee_id=$1) AS follows_me) fm
+    CROSS JOIN LATERAL (SELECT COUNT(*)::int AS mutual FROM follows a JOIN follows b ON b.follower_id=a.followee_id
+      WHERE a.follower_id=$1 AND b.followee_id=u.id) mu
+    WHERE u.status='active' AND u.id<>$1 AND u.gender<>''
+      AND NOT EXISTS(SELECT 1 FROM follows x WHERE x.follower_id=$1 AND x.followee_id=u.id)
+      AND NOT ${BLOCKED.replace(/\$2/g, 'u.id')}
+    ORDER BY score DESC, random() LIMIT 20`, [req.user.id, req.user.course || '']);
+  res.json(rows.map(r => ({ id: r.id, name: r.name, course: r.course, age: r.age, has_photo: r.has_photo, photo_v: r.photo_v,
+    reason: r.follows_me ? 'Follows you'
+      : r.mutual ? `Followed by ${r.mutual} ${r.mutual === 1 ? 'person' : 'people'} you follow`
+      : r.same_course ? 'Same course as you' : 'Suggested for you' })));
+}));
+
 app.post('/api/follow/:id', auth, wrap(async (req, res) => {
   const id = +req.params.id, me = req.user.id;
   if (!id || id === me) return res.status(400).json({ error: 'You can\u2019t follow yourself.' });
@@ -391,11 +419,11 @@ async function notify(user, actor, type, { post = null, body = '' } = {}) {
     let n;
     if (type === 'message')
       [n] = await q(`UPDATE notifications SET body=$3, cnt=cnt+1, created=now() WHERE user_id=$1 AND actor_id=$2 AND type='message' AND NOT is_read RETURNING id`, [user, actor, body]);
-    else if (type === 'like' || type === 'match' || type === 'follow')
+    else if (type === 'like' || type === 'match' || type === 'follow' || type === 'reel_like')
       [n] = await q(`INSERT INTO notifications(user_id,actor_id,type,post_id,body) SELECT $1,$2,$3,$4,$5
         WHERE NOT EXISTS(SELECT 1 FROM notifications WHERE user_id=$1 AND actor_id=$2 AND type=$3 AND post_id IS NOT DISTINCT FROM $4)
         RETURNING id`, [user, actor, type, post, body]);
-    if (!n && type !== 'like' && type !== 'match' && type !== 'follow')
+    if (!n && type !== 'like' && type !== 'match' && type !== 'follow' && type !== 'reel_like')
       [n] = await q('INSERT INTO notifications(user_id,actor_id,type,post_id,body) VALUES($1,$2,$3,$4,$5) RETURNING id', [user, actor, type, post, body]);
     if (n) await push(user, n.id);
   } catch (e) { console.error('notify failed', e.message); }
@@ -436,12 +464,135 @@ app.post('/api/notifications/:id/read', auth, wrap(async (req, res) => {
   await push(req.user.id); res.json({ ok: true });
 }));
 
+const REELS_ON = !!(process.env.S3_BUCKET && process.env.S3_ACCESS_KEY_ID && process.env.S3_SECRET_ACCESS_KEY);
+const BUCKET = process.env.S3_BUCKET;
+const MAX_REEL_BYTES = 50 * 1024 * 1024, MAX_REEL_SECONDS = 60;
+const VIDEO_TYPES = { 'video/mp4': 'mp4', 'video/quicktime': 'mov', 'video/webm': 'webm' };
+let s3, S3 = {};
+if (REELS_ON) {
+  S3 = { ...require('@aws-sdk/client-s3'), ...require('@aws-sdk/s3-request-presigner') };
+  s3 = new S3.S3Client({ region: process.env.S3_REGION || 'auto', endpoint: process.env.S3_ENDPOINT || undefined,
+    forcePathStyle: !!process.env.S3_ENDPOINT,
+    credentials: { accessKeyId: process.env.S3_ACCESS_KEY_ID, secretAccessKey: process.env.S3_SECRET_ACCESS_KEY } });
+}
+const putUrl = (key, type) => S3.getSignedUrl(s3, new S3.PutObjectCommand({ Bucket: BUCKET, Key: key, ContentType: type }), { expiresIn: 600 });
+const getUrl = key => S3.getSignedUrl(s3, new S3.GetObjectCommand({ Bucket: BUCKET, Key: key }), { expiresIn: 7200 });
+const delObj = key => { if (s3) s3.send(new S3.DeleteObjectCommand({ Bucket: BUCKET, Key: key })).catch(e => console.error('s3 delete', e.message)); };
+
+const REELQ = `SELECT r.id, r.user_id, r.caption, r.created, r.s3_key, r.duration, r.shares, u.name,
+  (u.photo IS NOT NULL) AS has_photo, u.photo_v, (r.user_id=$1) AS mine,
+  (SELECT COUNT(*)::int FROM reel_likes l WHERE l.reel_id=r.id) AS likes,
+  EXISTS(SELECT 1 FROM reel_likes l WHERE l.reel_id=r.id AND l.user_id=$1) AS liked,
+  (SELECT COUNT(*)::int FROM reel_comments c WHERE c.reel_id=r.id) AS comments
+  FROM reels r JOIN users u ON u.id=r.user_id AND u.status='active'
+  WHERE r.status='ready'
+  AND NOT EXISTS(SELECT 1 FROM blocks WHERE (by_id=$1 AND target=r.user_id) OR (by_id=r.user_id AND target=$1))
+  AND NOT EXISTS(SELECT 1 FROM reel_reports x WHERE x.reel_id=r.id AND x.by_id=$1)`;
+const reelRow = (me, id) => q(REELQ + ' AND r.id=$2', [me, id]).then(r => r[0]);
+const withUrls = rows => Promise.all(rows.map(async ({ s3_key, ...r }) => ({ ...r, url: await getUrl(s3_key) })));
+
+app.get('/api/reels', auth, wrap(async (req, res) => {
+  if (!REELS_ON) return res.json({ enabled: false, items: [] });
+  res.json({ enabled: true, items: await withUrls(await q(REELQ + ' ORDER BY r.id DESC LIMIT 20', [req.user.id])) });
+}));
+
+app.post('/api/reels/upload-url', rateLimit({ windowMs: 60 * 60 * 1000, max: 10 }), auth, wrap(async (req, res) => {
+  if (!REELS_ON) return res.status(503).json({ error: 'Reels aren\u2019t set up yet.' });
+  const type = String(req.body.type || ''), size = +req.body.size, dur = +req.body.duration, ext = VIDEO_TYPES[type];
+  if (!ext) return res.status(400).json({ error: 'Use an MP4, MOV or WebM video.' });
+  if (!(size > 0) || size > MAX_REEL_BYTES) return res.status(400).json({ error: 'Videos can be up to 50 MB.' });
+  if (!(dur > 0) || dur > MAX_REEL_SECONDS + 1) return res.status(400).json({ error: `Reels can be up to ${MAX_REEL_SECONDS} seconds.` });
+  const key = `reels/${req.user.id}/${require('crypto').randomUUID()}.${ext}`;
+  const [r] = await q('INSERT INTO reels(user_id,caption,s3_key,mime,size,duration) VALUES($1,$2,$3,$4,$5,$6) RETURNING id',
+    [req.user.id, clean(req.body.caption, 300), key, type, Math.round(size), dur]);
+  res.json({ id: r.id, url: await putUrl(key, type) });
+}));
+
+app.post('/api/reels/:id/complete', auth, wrap(async (req, res) => {
+  const id = +req.params.id || 0;
+  const [r] = await q(`SELECT * FROM reels WHERE id=$1 AND user_id=$2 AND status='pending'`, [id, req.user.id]);
+  if (!r) return res.sendStatus(404);
+  let ok = false;
+  try {
+    const h = await s3.send(new S3.HeadObjectCommand({ Bucket: BUCKET, Key: r.s3_key }));
+    ok = h.ContentLength > 0 && h.ContentLength <= MAX_REEL_BYTES && String(h.ContentType || '').startsWith('video/');
+  } catch {}
+  if (!ok) {
+    await q('DELETE FROM reels WHERE id=$1', [id]); delObj(r.s3_key);
+    return res.status(400).json({ error: 'The upload didn\u2019t go through, or the file is too large. Try again.' });
+  }
+  await q(`UPDATE reels SET status='ready' WHERE id=$1`, [id]);
+  res.json({ id });
+}));
+
+app.get('/api/reels/:id', auth, wrap(async (req, res) => {
+  if (!REELS_ON) return res.sendStatus(404);
+  const r = await reelRow(req.user.id, +req.params.id || 0);
+  if (!r) return res.sendStatus(404);
+  res.json((await withUrls([r]))[0]);
+}));
+
+app.post('/api/reels/:id/like', auth, wrap(async (req, res) => {
+  const id = +req.params.id || 0, me = req.user.id, r = await reelRow(me, id);
+  if (!r) return res.sendStatus(404);
+  const d = await q('DELETE FROM reel_likes WHERE reel_id=$1 AND user_id=$2 RETURNING 1', [id, me]);
+  if (!d.length) { await q('INSERT INTO reel_likes VALUES($1,$2)', [id, me]); notify(r.user_id, me, 'reel_like', { post: id }); }
+  res.json({ liked: !d.length });
+}));
+
+app.post('/api/reels/:id/share', auth, wrap(async (req, res) => {
+  const id = +req.params.id || 0;
+  if (!(await reelRow(req.user.id, id))) return res.sendStatus(404);
+  const [r] = await q('UPDATE reels SET shares=shares+1 WHERE id=$1 RETURNING shares', [id]);
+  res.json({ shares: r.shares });
+}));
+
+app.get('/api/reels/:id/comments', auth, wrap(async (req, res) => {
+  const id = +req.params.id || 0;
+  if (!(await reelRow(req.user.id, id))) return res.sendStatus(404);
+  res.json(await q(`SELECT c.id, c.user_id, c.body, c.created, u.name, (u.photo IS NOT NULL) AS has_photo, u.photo_v,
+      (c.user_id=$1 OR r.user_id=$1) AS can_delete
+    FROM reel_comments c JOIN users u ON u.id=c.user_id AND u.status='active' JOIN reels r ON r.id=c.reel_id
+    WHERE c.reel_id=$2 AND NOT EXISTS(SELECT 1 FROM blocks WHERE (by_id=$1 AND target=c.user_id) OR (by_id=c.user_id AND target=$1))
+    ORDER BY c.id LIMIT 200`, [req.user.id, id]));
+}));
+
+app.post('/api/reels/:id/comments', rateLimit({ windowMs: 60000, max: 20 }), auth, wrap(async (req, res) => {
+  const id = +req.params.id || 0, body = clean(req.body.body, 300);
+  if (!body) return res.status(400).json({ error: 'Write a comment first.' });
+  const r = await reelRow(req.user.id, id);
+  if (!r) return res.sendStatus(404);
+  await q('INSERT INTO reel_comments(reel_id,user_id,body) VALUES($1,$2,$3)', [id, req.user.id, body]);
+  notify(r.user_id, req.user.id, 'reel_comment', { post: id, body: body.slice(0, 80) });
+  res.json({ ok: true });
+}));
+
+app.delete('/api/reel-comments/:id', auth, wrap(async (req, res) => {
+  await q('DELETE FROM reel_comments c USING reels r WHERE c.id=$1 AND r.id=c.reel_id AND (c.user_id=$2 OR r.user_id=$2)', [+req.params.id || 0, req.user.id]);
+  res.json({ ok: true });
+}));
+
+app.delete('/api/reels/:id', auth, wrap(async (req, res) => {
+  const [r] = await q('DELETE FROM reels WHERE id=$1 AND user_id=$2 RETURNING s3_key', [+req.params.id || 0, req.user.id]);
+  if (r) delObj(r.s3_key);
+  res.json({ ok: true });
+}));
+
+app.post('/api/reels/:id/report', auth, wrap(async (req, res) => {
+  const id = +req.params.id || 0;
+  if (!(await reelRow(req.user.id, id))) return res.sendStatus(404);
+  await q('INSERT INTO reel_reports(reel_id,by_id,reason) VALUES($1,$2,$3) ON CONFLICT DO NOTHING', [id, req.user.id, clean(req.body.reason, 300)]);
+  res.json({ ok: true });
+}));
+
 app.get('/api/search', rateLimit({ windowMs: 60000, max: 60 }), auth, wrap(async (req, res) => {
   const term = clean(req.query.q, 60), type = req.query.type, me = req.user.id;
   if (term.length < 2) return res.json({ students: [], posts: [] });
   const like = '%' + term.replace(/[\\%_]/g, '\\$&') + '%';
   const students = type === 'posts' ? [] : await q(`SELECT ${PUB},
       EXISTS(SELECT 1 FROM swipes s WHERE s.from_id=$1 AND s.to_id=u.id AND s.liked) AS liked,
+      EXISTS(SELECT 1 FROM follows f WHERE f.follower_id=$1 AND f.followee_id=u.id) AS i_follow,
+      EXISTS(SELECT 1 FROM follows f WHERE f.follower_id=u.id AND f.followee_id=$1) AS follows_me,
       ${MATCH.replace(/\$2/g, 'u.id')} AS matched
     FROM users u WHERE status='active' AND id<>$1 AND gender<>'' AND (name ILIKE $2 ESCAPE '\\' OR course ILIKE $2 ESCAPE '\\')
     AND NOT ${BLOCKED.replace(/\$2/g, 'u.id')} ORDER BY name LIMIT 20`, [me, like]);
@@ -529,9 +680,31 @@ app.get('/api/admin/post-image/:id', ...admin, wrap(async (req, res) => {
   res.send(p.image);
 }));
 
+app.get('/api/admin/reels', ...admin, wrap(async (req, res) => {
+  if (!REELS_ON) return res.json([]);
+  const rows = await q(`SELECT r.id, r.user_id, r.caption, r.created, r.s3_key, u.name, u.status AS author_status,
+      COUNT(x.by_id)::int AS reports, string_agg(NULLIF(x.reason, ''), ' | ') AS reasons
+    FROM reels r JOIN users u ON u.id=r.user_id JOIN reel_reports x ON x.reel_id=r.id AND NOT x.resolved
+    WHERE r.status='ready' GROUP BY r.id, u.name, u.status ORDER BY MAX(x.created) DESC LIMIT 50`);
+  res.json(await withUrls(rows));
+}));
+
+app.delete('/api/admin/reels/:id', ...admin, wrap(async (req, res) => {
+  const [r] = await q('DELETE FROM reels WHERE id=$1 RETURNING s3_key, user_id', [+req.params.id || 0]);
+  if (r) { delObj(r.s3_key); await logAct(req.user.id, 'remove_reel', r.user_id, null, 'reel ' + req.params.id); }
+  res.json({ ok: true });
+}));
+
+app.post('/api/admin/reels/:id/dismiss', ...admin, wrap(async (req, res) => {
+  await q('UPDATE reel_reports SET resolved=true WHERE reel_id=$1', [+req.params.id || 0]);
+  await logAct(req.user.id, 'dismiss_reel_report', null, null, 'reel ' + req.params.id); res.json({ ok: true });
+}));
+
 const purge = () => {
   q(`DELETE FROM posts WHERE is_story AND created < now() - interval '24 hours'`).catch(console.error);
   q(`DELETE FROM notifications WHERE created < now() - interval '30 days'`).catch(console.error);
+  q(`DELETE FROM reels WHERE status='pending' AND created < now() - interval '1 hour' RETURNING s3_key`)
+    .then(rs => rs.forEach(r => delObj(r.s3_key))).catch(console.error);
 };
 
 app.post('/api/photo', auth, express.raw({ type: 'image/jpeg', limit: '600kb' }), wrap(async (req, res) => {
