@@ -1,0 +1,97 @@
+diff --git a/public/index.html b/public/index.html
+index 0202274..e25e47d 100644
+--- a/public/index.html
++++ b/public/index.html
+@@ -59,6 +59,7 @@ button.go{background:var(--lime);color:var(--ink);box-shadow:0 0 24px #C6FF3D55}
+ .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:20px;max-width:min(420px,92vw);background:var(--panel);border:2px solid var(--pink);border-radius:16px;padding:12px 16px;z-index:60;cursor:pointer;box-shadow:0 0 30px #FF2E9355}
+ .nitem{width:100%;text-align:left;color:var(--txt);font-weight:400;box-shadow:none;padding:14px 16px;background:var(--panel)}.nitem.unread{border-color:var(--pink)}
+ .lnk{background:none;box-shadow:none;padding:0;color:var(--txt);font-weight:700;gap:10px;text-align:left}
++.sug{min-width:150px;text-align:center;margin:0;display:flex;flex-direction:column;align-items:center;gap:6px;padding:14px}.dot.big2{width:64px;height:64px;font-size:1.4rem}
+ .hide{display:none}
+ @media(max-width:760px){.hero{grid-template-columns:1fr;padding-top:10px}.stage{display:none}}
+ </style></head><body><div class="wrap" id="root"></div>
+@@ -195,12 +196,14 @@ async function saved(){
+ async function feed(){
+   const v=$('#v');v.innerHTML='<p class="muted">Loading\u2026</p>';
+   const stories=await api('stories');let posts;
++  const sug=await api('suggestions').catch(()=>[]);
+   if(fscope===null){posts=await api('feed?scope=following');fscope=posts.some(p=>!p.mine)?'following':'everyone';if(fscope==='everyone')posts=await api('feed')}
+   else posts=await api('feed'+(fscope==='following'?'?scope=following':''));
+   const authors=[...new Map(stories.map(s=>[s.user_id,s])).values()];
+   v.innerHTML=`<div class="stories"><button class="st add" id="addst" type="button"><span class="dot">+</span><small>Your story</small></button>
+    ${authors.map(a=>`<button class="st" data-u="${a.user_id}" type="button"><span class="dot ring">${apic(a)}</span><small>${a.mine?'You':esc(a.name)}</small></button>`).join('')}</div>
+    <input id="stf" type="file" accept="image/*" hidden>
++   ${sug.length?`<div class="row sp" style="margin:4px 0"><b>People to follow</b><button class="ghost sm2" id="sall" type="button">See all</button></div><div class="stories">${sug.slice(0,8).map(u=>`<div class="card sug"><button class="lnk" data-prof="${u.id}" type="button" style="display:flex;flex-direction:column;align-items:center"><span class="dot big2">${pic(u)}</span><b>${esc(u.name)}</b></button><small class="muted">${esc(u.reason)}</small><button class="sm2" data-fol="${u.id}" type="button">Follow</button></div>`).join('')}</div>`:''}
+    <div class="card"><textarea id="cap" rows="2" maxlength="300" placeholder="What\u2019s happening on campus?"></textarea>
+    <img id="pv" class="pimg hide" alt="Photo preview"><p class="err" id="fe"></p>
+    <div class="row sp"><span><input id="pf" type="file" accept="image/*" hidden><button class="ghost" id="pk" type="button">Add photo</button></span><button class="go" id="pb">Post</button></div></div>
+@@ -215,6 +218,8 @@ async function feed(){
+   $('#stf').onchange=async e=>{const f=e.target.files[0];if(!f)return;
+     try{await api('posts','POST',{story:true,image:await shrink(f)});feed()}catch(er){alert(er.message)}};
+   $('#svd').onclick=saved;
++  if($('#sall'))$('#sall').onclick=()=>people(()=>go('feed'));
++  v.querySelectorAll('.sug [data-fol]').forEach(b=>b.onclick=async()=>{try{await api('follow/'+b.dataset.fol,'POST')}catch(e){return alert(e.message)}b.textContent='Following';b.classList.add('ghost');b.disabled=true});
+   $('#fs').querySelectorAll('button').forEach(b=>b.onclick=()=>{fscope=b.dataset.k;feed()});
+   v.querySelectorAll('.st[data-u]').forEach(b=>b.onclick=()=>viewStories(stories,stories.findIndex(s=>s.user_id==b.dataset.u)));
+   wirePosts(v,feed,false);
+@@ -371,6 +376,19 @@ async function userList(id,kind,back){
+     b.dataset.on=on?0:1;b.textContent=on?(kind==='followers'&&id===me.id?'Follow back':'Follow'):'Following';b.classList.toggle('ghost',!on)});
+ }
+ 
++async function people(back){
++  clearInterval(poll);view='user';
++  const v=$('#v'),list=await api('suggestions');
++  v.innerHTML=`<div class="row sp"><button class="ghost" id="bk" type="button">Back</button><b>People to follow</b><span></span></div>`+
++   (list.map(u=>`<div class="card row sp"><button class="lnk row" data-prof="${u.id}" type="button"><span class="dot">${pic(u)}</span><span><b>${esc(u.name)}, ${u.age}</b><br><span class="muted" style="font-weight:400">${esc(u.reason)}</span></span></button>
++    <button class="sm2" data-fol="${u.id}" type="button">Follow</button></div>`).join('')
++    ||'<div class="card"><p class="muted">No suggestions right now. Check back as more students join.</p></div>');
++  $('#bk').onclick=back;
++  v.querySelectorAll('[data-prof]').forEach(b=>b.onclick=()=>openProfile(+b.dataset.prof,()=>people(back)));
++  v.querySelectorAll('[data-fol]').forEach(b=>b.onclick=async()=>{try{await api('follow/'+b.dataset.fol,'POST')}catch(e){return alert(e.message)}
++    b.textContent='Following';b.classList.add('ghost');b.disabled=true});
++}
++
+ function when(t){const d=new Date(t),n=new Date();
+   return d.toDateString()===n.toDateString()?d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}):d.toLocaleDateString([],{month:'short',day:'numeric'})}
+ 
+@@ -440,8 +458,8 @@ function profile(){
+   };
+   renderPhoto();
+   api('users/'+me.id).then(d=>{const f=$('#fc');if(!f)return;
+-    f.innerHTML=`<button class="ghost sm2" id="f1" type="button"><b>${d.followers}</b> followers</button><button class="ghost sm2" id="f2" type="button"><b>${d.following}</b> following</button>`;
+-    $('#f1').onclick=()=>userList(me.id,'followers',()=>go('profile'));$('#f2').onclick=()=>userList(me.id,'following',()=>go('profile'))}).catch(()=>{});
++    f.innerHTML=`<button class="ghost sm2" id="f1" type="button"><b>${d.followers}</b> followers</button><button class="ghost sm2" id="f2" type="button"><b>${d.following}</b> following</button><button class="sm2" id="f3" type="button">Find people</button>`;
++    $('#f1').onclick=()=>userList(me.id,'followers',()=>go('profile'));$('#f2').onclick=()=>userList(me.id,'following',()=>go('profile'));$('#f3').onclick=()=>people(()=>go('profile'))}).catch(()=>{});
+   $('#sv').onclick=async()=>{try{await api('me','PUT',{name:$('#n').value,gender:$('#g').value,looking_for:$('#l').value,course:$('#c').value,bio:$('#b').value});
+     me=await api('me');queue=[];$('#m').textContent='Saved'}catch(e){$('#m').className='err';$('#m').textContent=e.message}};
+   if($('#adm'))$('#adm').onclick=()=>go('admin');
+diff --git a/server.js b/server.js
+index 87368cf..39f750a 100644
+--- a/server.js
++++ b/server.js
+@@ -332,6 +332,25 @@ app.delete('/api/comments/:id', auth, wrap(async (req, res) => {
+   res.json({ ok: true });
+ }));
+ 
++app.get('/api/suggestions', auth, wrap(async (req, res) => {
++  const rows = await q(`SELECT u.id, u.name, u.course, date_part('year', age(u.dob))::int AS age, (u.photo IS NOT NULL) AS has_photo, u.photo_v,
++      fm.follows_me, mu.mutual, (u.course<>'' AND lower(u.course)=lower($2)) AS same_course,
++      (fm.follows_me::int*3 + mu.mutual*2 + (u.course<>'' AND lower(u.course)=lower($2))::int*2
++        + COALESCE((u.last_seen > now() - interval '7 days')::int, 0)) AS score
++    FROM users u
++    CROSS JOIN LATERAL (SELECT EXISTS(SELECT 1 FROM follows WHERE follower_id=u.id AND followee_id=$1) AS follows_me) fm
++    CROSS JOIN LATERAL (SELECT COUNT(*)::int AS mutual FROM follows a JOIN follows b ON b.follower_id=a.followee_id
++      WHERE a.follower_id=$1 AND b.followee_id=u.id) mu
++    WHERE u.status='active' AND u.id<>$1 AND u.gender<>''
++      AND NOT EXISTS(SELECT 1 FROM follows x WHERE x.follower_id=$1 AND x.followee_id=u.id)
++      AND NOT ${BLOCKED.replace(/\$2/g, 'u.id')}
++    ORDER BY score DESC, random() LIMIT 20`, [req.user.id, req.user.course || '']);
++  res.json(rows.map(r => ({ id: r.id, name: r.name, course: r.course, age: r.age, has_photo: r.has_photo, photo_v: r.photo_v,
++    reason: r.follows_me ? 'Follows you'
++      : r.mutual ? `Followed by ${r.mutual} ${r.mutual === 1 ? 'person' : 'people'} you follow`
++      : r.same_course ? 'Same course as you' : 'Suggested for you' })));
++}));
++
+ app.post('/api/follow/:id', auth, wrap(async (req, res) => {
+   const id = +req.params.id, me = req.user.id;
+   if (!id || id === me) return res.status(400).json({ error: 'You can\u2019t follow yourself.' });

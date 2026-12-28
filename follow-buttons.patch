@@ -1,0 +1,79 @@
+diff --git a/public/index.html b/public/index.html
+index bbafb53..0202274 100644
+--- a/public/index.html
++++ b/public/index.html
+@@ -105,10 +105,11 @@ async function discover(){
+   if(!u){v.innerHTML='<div class="card"><h2>You’re all caught up</h2><p class="muted">New people join every day. Check back soon.</p></div>';return}
+   v.innerHTML=`<div class="card"><div class="big">${pic(u,u.name)}</div><div class="name">${esc(u.name)}, ${u.age}</div>
+   <p class="muted">${esc(u.course)||'Student'}</p><p>${esc(u.bio)||'<i class="muted">No bio yet</i>'}</p>
++  <button class="ghost sm2" id="vp" type="button">View profile and follow</button>
+   <div class="acts"><button class="ghost" id="no" aria-label="Pass">✕</button><button id="yes" aria-label="Like">♥</button></div>
+   <p style="text-align:center"><button class="ghost" id="rp" style="padding:6px 14px;font-weight:500">Report</button></p></div>`;
+   const act=async like=>{const r=await api('swipe','POST',{to:u.id,like});queue.shift();if(r.match)alert(`It’s a match with ${u.name}! Say hi in Matches.`);discover()};
+-  $('#no').onclick=()=>act(false);$('#yes').onclick=()=>act(true);
++  $('#no').onclick=()=>act(false);$('#yes').onclick=()=>act(true);$('#vp').onclick=()=>openProfile(u.id,()=>go('discover'));
+   $('#rp').onclick=async()=>{const reason=prompt('What’s the problem?');if(reason===null)return;await api('block','POST',{target:u.id,reason});queue.shift();discover()};
+ }
+ 
+@@ -290,11 +291,14 @@ function search(){
+     if(my!==sseq)return;
+     const st=d.students.map(u=>`<div class="card"><button class="lnk row" data-prof="${u.id}" type="button"><div class="dot">${pic(u)}</div><div style="min-width:0"><b>${esc(u.name)}, ${u.age}</b><br><span class="muted" style="font-weight:400">${esc(u.course)||'Student'}</span></div></button>
+       ${u.bio?`<p>${esc(u.bio)}</p>`:''}<div class="row" style="flex-wrap:wrap">${u.matched?`<button class="go sm2" data-chat="${u.id}" data-name="${esc(u.name)}" type="button">Message</button>`
+-      :u.liked?'<small class="muted">You liked them</small>':`<button class="sm2" data-slike="${u.id}" data-name="${esc(u.name)}" type="button">♥ Like</button>`}</div></div>`).join('');
++      :u.liked?'<small class="muted">You liked them</small>':`<button class="sm2" data-slike="${u.id}" data-name="${esc(u.name)}" type="button">♥ Like</button>`}<button class="${u.i_follow?'ghost':''} sm2" data-sfol="${u.id}" data-on="${u.i_follow?1:0}" data-back="${u.follows_me?1:0}" type="button">${u.i_follow?'Following':u.follows_me?'Follow back':'Follow'}</button></div></div>`).join('');
+     r.innerHTML=(st?`<h2 style="font-size:1.1rem;margin:8px 0">Students</h2>${st}`:'')+(d.posts.length?`<h2 style="font-size:1.1rem;margin:8px 0">Posts</h2>${d.posts.map(postCard).join('')}`:'')
+       ||`<div class="card"><h2>No results</h2><p class="muted">Nothing matched “${esc(lastQ)}”. Try a different name, course or word.</p></div>`;
+     wirePosts(r,run,false);
+     r.querySelectorAll('[data-chat]').forEach(b=>b.onclick=()=>chat({id:+b.dataset.chat,name:b.dataset.name},'search'));
++    r.querySelectorAll('[data-sfol]').forEach(b=>b.onclick=async()=>{const on=b.dataset.on==='1';
++      try{await api('follow/'+b.dataset.sfol,on?'DELETE':'POST')}catch(e){return alert(e.message)}
++      b.dataset.on=on?0:1;b.textContent=on?(b.dataset.back==='1'?'Follow back':'Follow'):'Following';b.classList.toggle('ghost',!on)});
+     r.querySelectorAll('[data-slike]').forEach(b=>b.onclick=async()=>{try{const x=await api('swipe','POST',{to:+b.dataset.slike,like:true});queue=[];
+       if(x.match)alert(`It’s a match with ${b.dataset.name}! Say hi in Chats.`);run()}catch(e){alert(e.message)}})};
+   let tm;$('#sq').oninput=()=>{clearTimeout(tm);tm=setTimeout(run,300)};
+@@ -358,13 +362,13 @@ async function userList(id,kind,back){
+   const v=$('#v'),list=await api('users/'+id+'/'+kind);
+   v.innerHTML=`<div class="row sp"><button class="ghost" id="bk" type="button">Back</button><b>${kind==='followers'?'Followers':'Following'}</b><span></span></div>`+
+    (list.map(u=>`<div class="card row sp"><button class="lnk row" data-prof="${u.id}" type="button"><span class="dot">${pic(u)}</span><span><b>${esc(u.name)}, ${u.age}</b><br><span class="muted" style="font-weight:400">${esc(u.course)}</span></span></button>
+-    ${u.id===me.id?'':`<button class="${u.i_follow?'ghost':''} sm2" data-fol="${u.id}" data-on="${u.i_follow?1:0}" type="button">${u.i_follow?'Following':'Follow'}</button>`}</div>`).join('')
++    ${u.id===me.id?'':`<button class="${u.i_follow?'ghost':''} sm2" data-fol="${u.id}" data-on="${u.i_follow?1:0}" type="button">${u.i_follow?'Following':kind==='followers'&&id===me.id?'Follow back':'Follow'}</button>`}</div>`).join('')
+     ||'<div class="card"><p class="muted">No one here yet.</p></div>');
+   $('#bk').onclick=back;
+   v.querySelectorAll('[data-prof]').forEach(b=>b.onclick=()=>openProfile(+b.dataset.prof,()=>userList(id,kind,back)));
+   v.querySelectorAll('[data-fol]').forEach(b=>b.onclick=async()=>{const on=b.dataset.on==='1';
+     try{await api('follow/'+b.dataset.fol,on?'DELETE':'POST')}catch(e){return alert(e.message)}
+-    b.dataset.on=on?0:1;b.textContent=on?'Follow':'Following';b.classList.toggle('ghost',!on)});
++    b.dataset.on=on?0:1;b.textContent=on?(kind==='followers'&&id===me.id?'Follow back':'Follow'):'Following';b.classList.toggle('ghost',!on)});
+ }
+ 
+ function when(t){const d=new Date(t),n=new Date();
+@@ -382,7 +386,7 @@ async function chats(){
+ async function chat(u,from='matches'){
+   let pick=null,lastT=0,data={messages:[],online:false};curChat=u.id;view='chat';
+   const EM=['❤️','😂','👍','😮','😢','🔥'];
+-  $('#v').innerHTML=`<div class="row sp"><button class="ghost" id="bk">Back</button><div style="text-align:center"><b>${esc(u.name)}</b><br><small class="muted" id="st">&nbsp;</small></div><button class="ghost" id="bl">Block</button></div>
++  $('#v').innerHTML=`<div class="row sp"><button class="ghost" id="bk">Back</button><div style="text-align:center"><button class="lnk" id="hp" type="button">${esc(u.name)}</button><br><small class="muted" id="st">&nbsp;</small></div><button class="ghost" id="bl">Block</button></div>
+   <div class="card"><div class="msgs" id="ms"></div><input id="cf" type="file" accept="image/*" hidden>
+   <div class="row"><button class="ghost" id="ci" type="button" aria-label="Send a photo">📷</button><input id="t" maxlength="1000" placeholder="Say hi"><button id="s">Send</button></div><p class="err" id="ce"></p></div>`;
+   const ago2=t=>{const a=ago(t);return a==='now'?'just now':a+' ago'};
+@@ -406,6 +410,7 @@ async function chat(u,from='matches'){
+   $('#cf').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;$('#ce').textContent='';
+     try{await api('messages/'+u.id,'POST',{image:await shrink(f)});load()}catch(er){$('#ce').textContent=er.message}};
+   const leave=()=>typeof from==='function'?from():go(from);$('#bk').onclick=leave;
++  $('#hp').onclick=()=>openProfile(u.id,()=>chat(u,from));
+   $('#bl').onclick=async()=>{if(confirm(`Block ${u.name}? You won\u2019t see each other again.`)){await api('block','POST',{target:u.id});leave()}};
+ }
+ 
+diff --git a/server.js b/server.js
+index e937f29..87368cf 100644
+--- a/server.js
++++ b/server.js
+@@ -443,6 +443,8 @@ app.get('/api/search', rateLimit({ windowMs: 60000, max: 60 }), auth, wrap(async
+   const like = '%' + term.replace(/[\\%_]/g, '\\$&') + '%';
+   const students = type === 'posts' ? [] : await q(`SELECT ${PUB},
+       EXISTS(SELECT 1 FROM swipes s WHERE s.from_id=$1 AND s.to_id=u.id AND s.liked) AS liked,
++      EXISTS(SELECT 1 FROM follows f WHERE f.follower_id=$1 AND f.followee_id=u.id) AS i_follow,
++      EXISTS(SELECT 1 FROM follows f WHERE f.follower_id=u.id AND f.followee_id=$1) AS follows_me,
+       ${MATCH.replace(/\$2/g, 'u.id')} AS matched
+     FROM users u WHERE status='active' AND id<>$1 AND gender<>'' AND (name ILIKE $2 ESCAPE '\\' OR course ILIKE $2 ESCAPE '\\')
+     AND NOT ${BLOCKED.replace(/\$2/g, 'u.id')} ORDER BY name LIMIT 20`, [me, like]);

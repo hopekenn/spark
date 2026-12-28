@@ -1,0 +1,35 @@
+diff --git a/public/index.html b/public/index.html
+index 0cead73..3e19078 100644
+--- a/public/index.html
++++ b/public/index.html
+@@ -135,8 +135,13 @@ function viewStories(list,i){
+   const show=()=>{if(i>=list.length)return close();const s=list[i];clearTimeout(t);
+     o.innerHTML=`<div class="sv"><div class="row sp"><b>${s.mine?'Your story':esc(s.name)} <small class="muted">${ago(s.created)}</small></b>
+       <button class="ghost" id="cl" type="button" aria-label="Close">✕</button></div>
+-      <img src="/api/post-image/${s.id}" alt="Story from ${esc(s.name)}">${s.caption?`<p>${esc(s.caption)}</p>`:''}</div>`;
+-    o.querySelector('#cl').onclick=e=>{e.stopPropagation();close()};t=setTimeout(()=>{i++;show()},5000)};
++      <img src="/api/post-image/${s.id}" alt="Story from ${esc(s.name)}">${s.caption?`<p>${esc(s.caption)}</p>`:''}
++      <div class="row">${s.mine?`<small class="muted">♥ ${s.likes} ${s.likes==1?'like':'likes'}</small>`:`<button class="ghost lk ${s.liked?'liked':''}" id="sl" type="button">${s.liked?'♥':'♡'} ${s.likes}</button>`}</div></div>`;
++    o.querySelector('#cl').onclick=e=>{e.stopPropagation();close()};
++    const sl=o.querySelector('#sl');if(sl)sl.onclick=async e=>{e.stopPropagation();clearTimeout(t);
++      try{const r=await api('posts/'+s.id+'/like','POST');s.likes+=(r.liked?1:0)-(s.liked?1:0);s.liked=r.liked;
++        sl.textContent=(r.liked?'♥ ':'♡ ')+s.likes;sl.classList.toggle('liked',r.liked)}catch{}
++      t=setTimeout(()=>{i++;show()},5000)};t=setTimeout(()=>{i++;show()},5000)};
+   o.onclick=()=>{i++;show()};show();
+ }
+ 
+diff --git a/server.js b/server.js
+index 0c029e9..cf1bbae 100644
+--- a/server.js
++++ b/server.js
+@@ -224,7 +224,9 @@ app.post('/api/posts', auth, postLimiter, wrap(async (req, res) => {
+ 
+ app.post('/api/posts/:id/like', auth, wrap(async (req, res) => {
+   const id = +req.params.id, me = req.user.id;
+-  if (!(await q('SELECT 1 FROM posts WHERE id=$1', [id])).length) return res.sendStatus(404);
++  if (!(await q(`SELECT 1 FROM posts p WHERE p.id=$2 AND (NOT p.is_story OR p.created > now() - interval '24 hours')
++    AND (p.user_id=$1 OR NOT EXISTS(SELECT 1 FROM blocks WHERE (by_id=$1 AND target=p.user_id) OR (by_id=p.user_id AND target=$1)))`, [me, id])).length)
++    return res.sendStatus(404);
+   const d = await q('DELETE FROM likes WHERE post_id=$1 AND user_id=$2 RETURNING 1', [id, me]);
+   if (!d.length) await q('INSERT INTO likes VALUES($1,$2)', [id, me]);
+   res.json({ liked: !d.length });

@@ -1,0 +1,178 @@
+diff --git a/public/index.html b/public/index.html
+index b8b1f5e..0cead73 100644
+--- a/public/index.html
++++ b/public/index.html
+@@ -52,6 +52,7 @@ button.go{background:var(--lime);color:var(--ink);box-shadow:0 0 24px #C6FF3D55}
+ .mi{display:block;max-width:100%;max-height:240px;border-radius:12px;margin-bottom:4px}
+ .rx{font-size:.85rem;background:var(--panel);border:1px solid var(--line);border-radius:99px;padding:0 8px}
+ .pk{display:flex;gap:4px;flex-wrap:wrap}.pk button{padding:4px 8px;box-shadow:none}
++.cm{margin-top:10px;border-top:1px solid var(--line);padding-top:6px}.cm input{margin:0}.cap{overflow-wrap:anywhere;white-space:pre-wrap}
+ .hide{display:none}
+ @media(max-width:760px){.hero{grid-template-columns:1fr;padding-top:10px}.stage{display:none}}
+ </style></head><body><div class="wrap" id="root"></div>
+@@ -119,10 +120,13 @@ async function shrink(f,max=1080){
+   c.width=Math.round(b.width*k);c.height=Math.round(b.height*k);c.getContext('2d').drawImage(b,0,0,c.width,c.height);
+   return c.toDataURL('image/jpeg',.8)}
+ 
+-const postCard=p=>`<div class="card post"><div class="row"><span class="dot sm">${apic(p)}</span><b>${esc(p.name)}</b><span class="when">${ago(p.created)}</span></div>
+-  ${p.caption?`<p>${esc(p.caption)}</p>`:''}${p.has_image?`<img class="pimg" loading="lazy" alt="Post photo" src="/api/post-image/${p.id}">`:''}
+-  <div class="row sp"><button class="ghost lk ${p.liked?'liked':''}" data-like="${p.id}" data-liked="${p.liked?1:0}" data-n="${p.likes}" type="button">${p.liked?'♥':'♡'} ${p.likes}</button>
+-  ${p.mine?`<button class="ghost sm2" data-del="${p.id}" type="button">Delete</button>`:`<button class="ghost sm2" data-rep="${p.id}" type="button">Report</button>`}</div></div>`;
++const postCard=p=>`<div class="card post"><div class="row"><span class="dot sm">${apic(p)}</span><b>${esc(p.name)}</b><span class="when">${ago(p.created)}${p.edited_at?' · edited':''}</span></div>
++  <p class="cap ${p.caption?'':'hide'}">${esc(p.caption)}</p>${p.has_image?`<img class="pimg" loading="lazy" alt="Post photo" src="/api/post-image/${p.id}">`:''}
++  <div class="row sp" style="flex-wrap:wrap"><span class="row"><button class="ghost lk ${p.liked?'liked':''}" data-like="${p.id}" data-liked="${p.liked?1:0}" data-n="${p.likes}" type="button">${p.liked?'♥':'♡'} ${p.likes}</button>
++  <button class="ghost sm2" data-cm="${p.id}" type="button" aria-label="Comments">💬 ${p.comments}</button>
++  <button class="ghost sm2 ${p.saved?'liked':''}" data-save="${p.id}" type="button">${p.saved?'Saved':'Save'}</button></span>
++  <span class="row">${p.mine?`<button class="ghost sm2" data-edit="${p.id}" type="button">Edit</button><button class="ghost sm2" data-del="${p.id}" type="button">Delete</button>`:`<button class="ghost sm2" data-rep="${p.id}" type="button">Report</button>`}</span></div>
++  <div class="cm hide" id="cm${p.id}"></div></div>`;
+ 
+ function viewStories(list,i){
+   let t;const o=document.createElement('div');o.className='ov';document.body.appendChild(o);
+@@ -136,6 +140,43 @@ function viewStories(list,i){
+   o.onclick=()=>{i++;show()};show();
+ }
+ 
++async function loadComments(pid,box,btn){
++  let list=[];try{list=await api('posts/'+pid+'/comments')}catch{}
++  btn.textContent='💬 '+list.length;
++  box.innerHTML=(list.map(c=>`<div class="row" style="align-items:flex-start;margin:8px 0"><span class="dot sm">${apic(c)}</span>
++    <div style="flex:1;min-width:0"><b>${esc(c.name)}</b> <small class="muted">${ago(c.created)}</small>${c.can_delete?` <button class="ghost sm2" data-cd="${c.id}" type="button">Delete</button>`:''}<br>${esc(c.body)}</div></div>`).join('')
++    ||'<p class="muted">No comments yet.</p>')+`<div class="row"><input maxlength="300" placeholder="Add a comment" aria-label="Add a comment"><button class="go sm2" type="button">Post</button></div><p class="err"></p>`;
++  const inp=box.querySelector('input'),send=async()=>{const t=inp.value.trim();if(!t)return;
++    try{await api('posts/'+pid+'/comments','POST',{body:t});loadComments(pid,box,btn)}catch(e){box.querySelector('.err').textContent=e.message}};
++  box.querySelector('.go').onclick=send;inp.onkeydown=e=>{if(e.key==='Enter')send()};
++  box.querySelectorAll('[data-cd]').forEach(x=>x.onclick=async()=>{await api('comments/'+x.dataset.cd,'DELETE');loadComments(pid,box,btn)});
++}
++
++function wirePosts(v,refresh,inSaved){
++  v.querySelectorAll('[data-like]').forEach(b=>b.onclick=async()=>{
++    const r=await api('posts/'+b.dataset.like+'/like','POST'),n=+b.dataset.n+(r.liked?1:0)-(b.dataset.liked==='1'?1:0);
++    b.dataset.liked=r.liked?'1':'0';b.dataset.n=n;b.textContent=(r.liked?'♥ ':'♡ ')+n;b.classList.toggle('liked',r.liked)});
++  v.querySelectorAll('[data-save]').forEach(b=>b.onclick=async()=>{
++    const r=await api('posts/'+b.dataset.save+'/save','POST');b.textContent=r.saved?'Saved':'Save';b.classList.toggle('liked',r.saved);if(inSaved&&!r.saved)refresh()});
++  v.querySelectorAll('[data-cm]').forEach(b=>b.onclick=()=>{const box=document.getElementById('cm'+b.dataset.cm);
++    if(!box.classList.toggle('hide'))loadComments(b.dataset.cm,box,b)});
++  v.querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>{
++    const cap=b.closest('.post').querySelector('.cap'),box=document.createElement('div');
++    box.innerHTML='<textarea maxlength="300" rows="3" aria-label="Edit your post"></textarea><p class="err"></p><div class="row"><button class="go sm2" type="button">Save</button><button class="ghost sm2" type="button">Cancel</button></div>';
++    const ta=box.querySelector('textarea'),[sv,cn]=box.querySelectorAll('button');ta.value=cap.textContent;cap.replaceWith(box);ta.focus();
++    cn.onclick=refresh;sv.onclick=async()=>{try{await api('posts/'+b.dataset.edit,'PUT',{caption:ta.value});refresh()}catch(e){box.querySelector('.err').textContent=e.message}}});
++  v.querySelectorAll('[data-del]').forEach(b=>b.onclick=async()=>{if(confirm('Delete this post?')){await api('posts/'+b.dataset.del,'DELETE');refresh()}});
++  v.querySelectorAll('[data-rep]').forEach(b=>b.onclick=async()=>{const reason=prompt('What\u2019s the problem with this post?');
++    if(reason===null)return;await api('posts/'+b.dataset.rep+'/report','POST',{reason});refresh()});
++}
++
++async function saved(){
++  const v=$('#v'),posts=await api('saved');
++  v.innerHTML=`<div class="row sp"><button class="ghost" id="bk">Back</button><b>Saved posts</b><span></span></div>
++   ${posts.map(postCard).join('')||'<div class="card"><h2>Nothing saved yet</h2><p class="muted">Tap Save on a post to keep it here.</p></div>'}`;
++  $('#bk').onclick=feed;wirePosts(v,saved,true);
++}
++
+ async function feed(){
+   const v=$('#v');v.innerHTML='<p class="muted">Loading\u2026</p>';
+   const [posts,stories]=await Promise.all([api('feed'),api('stories')]);
+@@ -146,6 +187,7 @@ async function feed(){
+    <div class="card"><textarea id="cap" rows="2" maxlength="300" placeholder="What\u2019s happening on campus?"></textarea>
+    <img id="pv" class="pimg hide" alt="Photo preview"><p class="err" id="fe"></p>
+    <div class="row sp"><span><input id="pf" type="file" accept="image/*" hidden><button class="ghost" id="pk" type="button">Add photo</button></span><button class="go" id="pb">Post</button></div></div>
++   <div class="row sp" style="margin:6px 0"><b>Campus feed</b><button class="ghost sm2" id="svd" type="button">Saved posts</button></div>
+    ${posts.map(postCard).join('')||'<div class="card"><h2>No posts yet</h2><p class="muted">Be the first to post something.</p></div>'}`;
+   let img=null;
+   $('#pk').onclick=()=>$('#pf').click();
+@@ -155,13 +197,9 @@ async function feed(){
+   $('#addst').onclick=()=>$('#stf').click();
+   $('#stf').onchange=async e=>{const f=e.target.files[0];if(!f)return;
+     try{await api('posts','POST',{story:true,image:await shrink(f)});feed()}catch(er){alert(er.message)}};
++  $('#svd').onclick=saved;
+   v.querySelectorAll('.st[data-u]').forEach(b=>b.onclick=()=>viewStories(stories,stories.findIndex(s=>s.user_id==b.dataset.u)));
+-  v.querySelectorAll('[data-like]').forEach(b=>b.onclick=async()=>{
+-    const r=await api('posts/'+b.dataset.like+'/like','POST'),n=+b.dataset.n+(r.liked?1:0)-(b.dataset.liked==='1'?1:0);
+-    b.dataset.liked=r.liked?'1':'0';b.dataset.n=n;b.textContent=(r.liked?'♥ ':'♡ ')+n;b.classList.toggle('liked',r.liked)});
+-  v.querySelectorAll('[data-del]').forEach(b=>b.onclick=async()=>{if(confirm('Delete this post?')){await api('posts/'+b.dataset.del,'DELETE');feed()}});
+-  v.querySelectorAll('[data-rep]').forEach(b=>b.onclick=async()=>{const reason=prompt('What\u2019s the problem with this post?');
+-    if(reason===null)return;await api('posts/'+b.dataset.rep+'/report','POST',{reason});feed()});
++  wirePosts(v,feed,false);
+ }
+ 
+ function when(t){const d=new Date(t),n=new Date();
+diff --git a/server.js b/server.js
+index 8aad79d..0c029e9 100644
+--- a/server.js
++++ b/server.js
+@@ -31,7 +31,12 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ;
+ ALTER TABLE messages ADD COLUMN IF NOT EXISTS read_at TIMESTAMPTZ;
+ ALTER TABLE messages ADD COLUMN IF NOT EXISTS image BYTEA;
+ CREATE TABLE IF NOT EXISTS message_reactions(message_id INT REFERENCES messages(id) ON DELETE CASCADE, user_id INT, emoji TEXT,
+-  PRIMARY KEY(message_id, user_id));`;
++  PRIMARY KEY(message_id, user_id));
++ALTER TABLE posts ADD COLUMN IF NOT EXISTS edited_at TIMESTAMPTZ;
++CREATE TABLE IF NOT EXISTS comments(id SERIAL PRIMARY KEY, post_id INT REFERENCES posts(id) ON DELETE CASCADE, user_id INT NOT NULL,
++  body TEXT NOT NULL, created TIMESTAMPTZ DEFAULT now());
++CREATE TABLE IF NOT EXISTS saves(post_id INT REFERENCES posts(id) ON DELETE CASCADE, user_id INT, created TIMESTAMPTZ DEFAULT now(),
++  PRIMARY KEY(post_id, user_id));`;
+ 
+ const PUB = `id, name, gender, course, bio, date_part('year', age(dob))::int AS age, (photo IS NOT NULL) AS has_photo, photo_v`;
+ const wrap = fn => (req, res) => fn(req, res).catch(e => { console.error(e); res.status(500).json({ error: 'Something went wrong.' }); });
+@@ -191,7 +196,9 @@ app.post('/api/message/:id/react', auth, wrap(async (req, res) => {
+ const POSTQ = `SELECT p.id, p.user_id, p.caption, p.created, (p.image IS NOT NULL) AS has_image,
+   u.name, (u.photo IS NOT NULL) AS has_photo, u.photo_v, (p.user_id=$1) AS mine,
+   (SELECT COUNT(*)::int FROM likes l WHERE l.post_id=p.id) AS likes,
+-  EXISTS(SELECT 1 FROM likes l WHERE l.post_id=p.id AND l.user_id=$1) AS liked
++  EXISTS(SELECT 1 FROM likes l WHERE l.post_id=p.id AND l.user_id=$1) AS liked,
++  (SELECT COUNT(*)::int FROM comments c WHERE c.post_id=p.id) AS comments,
++  EXISTS(SELECT 1 FROM saves s WHERE s.post_id=p.id AND s.user_id=$1) AS saved, p.edited_at
+   FROM posts p JOIN users u ON u.id=p.user_id
+   WHERE p.is_story=$2 AND NOT EXISTS(SELECT 1 FROM blocks WHERE (by_id=$1 AND target=p.user_id) OR (by_id=p.user_id AND target=$1))
+   AND NOT EXISTS(SELECT 1 FROM post_reports r WHERE r.post_id=p.id AND r.by_id=$1)`;
+@@ -243,6 +250,50 @@ app.get('/api/post-image/:id', auth, wrap(async (req, res) => {
+   res.send(p.image);
+ }));
+ 
++const visible = (me, id) => q(`SELECT user_id FROM posts WHERE id=$2 AND NOT is_story
++  AND NOT EXISTS(SELECT 1 FROM blocks WHERE (by_id=$1 AND target=user_id) OR (by_id=user_id AND target=$1))`, [me, id]).then(r => r[0]);
++
++app.get('/api/saved', auth, wrap(async (req, res) => res.json(await q(
++  POSTQ + ` AND EXISTS(SELECT 1 FROM saves s2 WHERE s2.post_id=p.id AND s2.user_id=$1) ORDER BY p.id DESC LIMIT 50`, [req.user.id, false]))));
++
++app.post('/api/posts/:id/save', auth, wrap(async (req, res) => {
++  const id = +req.params.id, me = req.user.id;
++  if (!(await visible(me, id))) return res.sendStatus(404);
++  const d = await q('DELETE FROM saves WHERE post_id=$1 AND user_id=$2 RETURNING 1', [id, me]);
++  if (!d.length) await q('INSERT INTO saves(post_id,user_id) VALUES($1,$2)', [id, me]);
++  res.json({ saved: !d.length });
++}));
++
++app.put('/api/posts/:id', auth, wrap(async (req, res) => {
++  const r = await q(`UPDATE posts SET edited_at = CASE WHEN caption<>$1 THEN now() ELSE edited_at END, caption=$1
++    WHERE id=$2 AND user_id=$3 AND NOT is_story AND (image IS NOT NULL OR $1<>'') RETURNING id`,
++    [clean(req.body.caption, 300), +req.params.id, req.user.id]);
++  if (!r.length) return res.status(400).json({ error: 'Couldn\u2019t save. A post needs text or a photo.' });
++  res.json({ ok: true });
++}));
++
++app.get('/api/posts/:id/comments', auth, wrap(async (req, res) => {
++  if (!(await visible(req.user.id, +req.params.id))) return res.sendStatus(404);
++  res.json(await q(`SELECT c.id, c.user_id, c.body, c.created, u.name, (u.photo IS NOT NULL) AS has_photo, u.photo_v,
++      (c.user_id=$1 OR p.user_id=$1) AS can_delete
++    FROM comments c JOIN users u ON u.id=c.user_id JOIN posts p ON p.id=c.post_id
++    WHERE c.post_id=$2 AND NOT EXISTS(SELECT 1 FROM blocks WHERE (by_id=$1 AND target=c.user_id) OR (by_id=c.user_id AND target=$1))
++    ORDER BY c.id LIMIT 200`, [req.user.id, +req.params.id]));
++}));
++
++app.post('/api/posts/:id/comments', rateLimit({ windowMs: 60000, max: 20 }), auth, wrap(async (req, res) => {
++  const id = +req.params.id, body = clean(req.body.body, 300);
++  if (!body) return res.status(400).json({ error: 'Write a comment first.' });
++  if (!(await visible(req.user.id, id))) return res.sendStatus(404);
++  await q('INSERT INTO comments(post_id,user_id,body) VALUES($1,$2,$3)', [id, req.user.id, body]);
++  res.json({ ok: true });
++}));
++
++app.delete('/api/comments/:id', auth, wrap(async (req, res) => {
++  await q('DELETE FROM comments c USING posts p WHERE c.id=$1 AND p.id=c.post_id AND (c.user_id=$2 OR p.user_id=$2)', [+req.params.id, req.user.id]);
++  res.json({ ok: true });
++}));
++
+ const purge = () => q(`DELETE FROM posts WHERE is_story AND created < now() - interval '24 hours'`).catch(console.error);
+ 
+ app.post('/api/photo', auth, express.raw({ type: 'image/jpeg', limit: '600kb' }), wrap(async (req, res) => {
