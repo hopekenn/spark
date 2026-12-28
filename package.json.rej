@@ -1,0 +1,10 @@
+diff a/package.json b/package.json	(rejected hunks)
+@@ -4,6 +4,8 @@
+   "main": "server.js",
+   "scripts": { "start": "node server.js" },
+   "dependencies": {
++    "@aws-sdk/client-s3": "^3.600.0",
++    "@aws-sdk/s3-request-presigner": "^3.600.0",
+     "bcryptjs": "^2.4.3",
+     "cookie-parser": "^1.4.6",
+     "express": "^4.19.2",

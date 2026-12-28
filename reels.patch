@@ -1,0 +1,444 @@
+diff --git a/.env.example b/.env.example
+index f868ed0..7a3bca0 100644
+--- a/.env.example
++++ b/.env.example
+@@ -1,3 +1,10 @@
+ DATABASE_URL=postgresql://user:password@ep-xxxx.neon.tech/neondb?sslmode=require
+ JWT_SECRET=change-me-long-random-string
+ ALLOWED_DOMAINS=students.example.ac.ke
++
++# Reels (video storage). Any S3-compatible bucket works, e.g. Cloudflare R2.
++S3_BUCKET=
++S3_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com
++S3_REGION=auto
++S3_ACCESS_KEY_ID=
++S3_SECRET_ACCESS_KEY=
+diff --git a/README.md b/README.md
+index 5bd4793..199eabc 100644
+--- a/README.md
++++ b/README.md
+@@ -27,3 +27,18 @@ UPDATE users SET is_admin = true WHERE email = 'you@school.edu';
+ ```
+ 
+ An **Admin** button then appears on your Me tab: stats, reports, users (search, suspend, ban, restore) and posts (remove). Every admin action is recorded in the `admin_log` table. Admins can't be suspended or banned from the app.
++
++## Reels (short videos)
++Videos are stored in an S3-compatible bucket, not in Neon. Browsers upload straight to the bucket using short-lived signed links, and play back through signed links that expire after 2 hours, so the bucket stays private.
++
++1. Create a bucket (for example Cloudflare R2) and an API token with read and write access to it.
++2. Set `S3_BUCKET`, `S3_ENDPOINT`, `S3_REGION`, `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` (see `.env.example`).
++3. Add a CORS rule to the bucket so browsers can upload and play:
++
++```json
++[{"AllowedOrigins":["https://your-site.com","http://localhost:3000"],"AllowedMethods":["GET","PUT","HEAD"],"AllowedHeaders":["Content-Type"],"MaxAgeSeconds":3600}]
++```
++
++4. `npm install`, restart the server.
++
++Limits: 60 seconds and 50 MB per reel, MP4, MOV or WebM. Without the S3 settings the Reels tab shows "not set up yet" and everything else keeps working. Optional: add a lifecycle rule to delete objects under `reels/` that never finished uploading.
+diff --git a/package.json b/package.json
+index ad1186e..7831587 100644
+--- a/package.json
++++ b/package.json
+@@ -4,6 +4,8 @@
+   "main": "server.js",
+   "scripts": { "start": "node server.js" },
+   "dependencies": {
++    "@aws-sdk/client-s3": "^3.600.0",
++    "@aws-sdk/s3-request-presigner": "^3.600.0",
+     "bcryptjs": "^2.4.3",
+     "cookie-parser": "^1.4.6",
+     "express": "^4.19.2",
+diff --git a/public/index.html b/public/index.html
+index e25e47d..0236784 100644
+--- a/public/index.html
++++ b/public/index.html
+@@ -60,6 +60,7 @@ button.go{background:var(--lime);color:var(--ink);box-shadow:0 0 24px #C6FF3D55}
+ .nitem{width:100%;text-align:left;color:var(--txt);font-weight:400;box-shadow:none;padding:14px 16px;background:var(--panel)}.nitem.unread{border-color:var(--pink)}
+ .lnk{background:none;box-shadow:none;padding:0;color:var(--txt);font-weight:700;gap:10px;text-align:left}
+ .sug{min-width:150px;text-align:center;margin:0;display:flex;flex-direction:column;align-items:center;gap:6px;padding:14px}.dot.big2{width:64px;height:64px;font-size:1.4rem}
++.rv{width:100%;max-height:70vh;background:#000;border-radius:14px;margin:8px 0;display:block;cursor:pointer}
+ .hide{display:none}
+ @media(max-width:760px){.hero{grid-template-columns:1fr;padding-top:10px}.stage{display:none}}
+ </style></head><body><div class="wrap" id="root"></div>
+@@ -91,12 +92,12 @@ function landing(mode='signup'){
+ 
+ function shell(active){
+   root.innerHTML=`<div class="app"><div class="top"><span class="logo">spark<i>.</i></span><span class="row"><button class="ghost sm2 ${active=='notifs'?'on':''}" id="bell" type="button" aria-label="Notifications">🔔<span class="badge" id="nb"></span></button><button class="ghost sm2 ${active=='search'?'on':''}" id="gs" type="button" aria-label="Search">🔍 Search</button></span></div>
+-  <div class="tabs nav">${[['discover','Discover'],['feed','Feed'],['matches','Matches'],['chats','Chats'],['profile','Me']].map(([k,l])=>`<button class="${k==active?'on':''}" data-k="${k}">${l}</button>`).join('')}</div><div id="v"></div></div>`;
++  <div class="tabs nav">${[['discover','Discover'],['feed','Feed'],['reels','Reels'],['matches','Matches'],['chats','Chats'],['profile','Me']].map(([k,l])=>`<button class="${k==active?'on':''}" data-k="${k}">${l}</button>`).join('')}</div><div id="v"></div></div>`;
+   root.querySelectorAll('.nav button').forEach(b=>b.onclick=()=>go(b.dataset.k));
+   $('#gs').onclick=()=>go('search');
+   $('#bell').onclick=()=>go('notifs');updateBadge();
+ }
+-function go(k){clearInterval(poll);curChat=0;view=k;shell(k);({discover,feed,matches,chats,profile,admin,search,notifs})[k]()}
++function go(k){stopVideos();clearInterval(poll);curChat=0;view=k;shell(k);({discover,feed,reels,matches,chats,profile,admin,search,notifs})[k]()}
+ 
+ async function discover(){
+   const v=$('#v');
+@@ -155,16 +156,16 @@ function viewStories(list,i){
+   o.onclick=()=>{i++;show()};show();
+ }
+ 
+-async function loadComments(pid,box,btn){
+-  let list=[];try{list=await api('posts/'+pid+'/comments')}catch{}
++async function loadComments(pid,box,btn,base='posts',del='comments'){
++  let list=[];try{list=await api(base+'/'+pid+'/comments')}catch{}
+   btn.textContent='💬 '+list.length;
+   box.innerHTML=(list.map(c=>`<div class="row" style="align-items:flex-start;margin:8px 0"><span class="dot sm">${apic(c)}</span>
+     <div style="flex:1;min-width:0"><b>${esc(c.name)}</b> <small class="muted">${ago(c.created)}</small>${c.can_delete?` <button class="ghost sm2" data-cd="${c.id}" type="button">Delete</button>`:''}<br>${esc(c.body)}</div></div>`).join('')
+     ||'<p class="muted">No comments yet.</p>')+`<div class="row"><input maxlength="300" placeholder="Add a comment" aria-label="Add a comment"><button class="go sm2" type="button">Post</button></div><p class="err"></p>`;
+   const inp=box.querySelector('input'),send=async()=>{const t=inp.value.trim();if(!t)return;
+-    try{await api('posts/'+pid+'/comments','POST',{body:t});loadComments(pid,box,btn)}catch(e){box.querySelector('.err').textContent=e.message}};
++    try{await api(base+'/'+pid+'/comments','POST',{body:t});loadComments(pid,box,btn,base,del)}catch(e){box.querySelector('.err').textContent=e.message}};
+   box.querySelector('.go').onclick=send;inp.onkeydown=e=>{if(e.key==='Enter')send()};
+-  box.querySelectorAll('[data-cd]').forEach(x=>x.onclick=async()=>{await api('comments/'+x.dataset.cd,'DELETE');loadComments(pid,box,btn)});
++  box.querySelectorAll('[data-cd]').forEach(x=>x.onclick=async()=>{await api(del+'/'+x.dataset.cd,'DELETE');loadComments(pid,box,btn,base,del)});
+ }
+ 
+ function wirePosts(v,refresh,inSaved){
+@@ -229,10 +230,10 @@ let atab='stats';
+ async function admin(){
+   const v=$('#v');
+   v.innerHTML=`<div class="row sp"><button class="ghost" id="bk">Back</button><b>Admin</b><span></span></div>
+-   <div class="tabs" id="at" style="margin:10px 0;flex-wrap:wrap">${[['stats','Stats'],['reports','Reports'],['users','Users'],['posts','Posts']].map(([k,l])=>`<button data-k="${k}" type="button">${l}</button>`).join('')}</div><div id="av"></div>`;
++   <div class="tabs" id="at" style="margin:10px 0;flex-wrap:wrap">${[['stats','Stats'],['reports','Reports'],['reels','Reels'],['users','Users'],['posts','Posts']].map(([k,l])=>`<button data-k="${k}" type="button">${l}</button>`).join('')}</div><div id="av"></div>`;
+   $('#bk').onclick=()=>go('profile');
+   const tabs=[...document.querySelectorAll('#at button')];
+-  const open=k=>{atab=k;tabs.forEach(b=>b.classList.toggle('on',b.dataset.k==k));({stats:aStats,reports:aReports,users:aUsers,posts:aPosts})[k]()};
++  const open=k=>{atab=k;tabs.forEach(b=>b.classList.toggle('on',b.dataset.k==k));({stats:aStats,reports:aReports,reels:aReels,users:aUsers,posts:aPosts})[k]()};
+   tabs.forEach(b=>b.onclick=()=>open(b.dataset.k));open(atab);
+ }
+ const adminAct=async b=>{const d=b.dataset,a=d.a;
+@@ -241,6 +242,8 @@ const adminAct=async b=>{const d=b.dataset,a=d.a;
+   else if(a==='disuser')await api('admin/reports/user','POST',{by_id:+d.b,target:+d.u})
+   else if(a==='susp'){const days=prompt('Suspend for how many days?','7');if(!days)return;await api('admin/users/'+d.u+'/status','POST',{status:'suspended',days:+days})}
+   else if(a==='ban'){if(!confirm('Ban this account permanently?'))return;await api('admin/users/'+d.u+'/status','POST',{status:'banned'})}
++  else if(a==='rmreel'){if(!confirm('Remove this reel permanently?'))return;await api('admin/reels/'+d.p,'DELETE')}
++  else if(a==='disreel')await api('admin/reels/'+d.p+'/dismiss','POST')
+   else if(a==='restore')await api('admin/users/'+d.u+'/status','POST',{status:'active'})};
+ const wireAdmin=el=>el.onclick=async e=>{const b=e.target.closest('button[data-a]');if(!b)return;
+   try{await adminAct(b);admin()}catch(er){alert(er.message)}};
+@@ -314,7 +317,7 @@ function search(){
+ 
+ let unread=0,es=null,curChat=0,view='';
+ const ntext=n=>({like:`${n.actor} liked your ${n.body||'post'}`,comment:`${n.actor} commented: “${n.body}”`,
+-  message:n.cnt>1?`${n.actor} sent you ${n.cnt} messages`:`${n.actor}: ${n.body}`,match:`It’s a match with ${n.actor}!`,follow:`${n.actor} started following you`}[n.type]||`${n.actor} sent you something`);
++  message:n.cnt>1?`${n.actor} sent you ${n.cnt} messages`:`${n.actor}: ${n.body}`,match:`It’s a match with ${n.actor}!`,follow:`${n.actor} started following you`,reel_like:`${n.actor} liked your reel`,reel_comment:`${n.actor} commented on your reel: “${n.body}”`}[n.type]||`${n.actor} sent you something`);
+ function updateBadge(){const b=$('#nb');if(b){b.textContent=unread>9?'9+':unread;b.style.display=unread?'inline-block':'none'}
+   document.title=(unread?`(${unread}) `:'')+'Spark: dating for students'}
+ function toast(n){document.querySelectorAll('.toast').forEach(x=>x.remove());
+@@ -331,7 +334,8 @@ async function startNotifs(){
+ }
+ async function openNotif(n){
+   if(!n.is_read)await api('notifications/'+n.id+'/read','POST').catch(()=>{});
+-  if(n.type==='follow')openProfile(n.actor_id,()=>go('notifs'));
++  if(n.type.startsWith('reel_'))openReel(n.post_id,()=>go('notifs'));
++  else if(n.type==='follow')openProfile(n.actor_id,()=>go('notifs'));
+   else if(n.type==='message'||n.type==='match')chat({id:n.actor_id,name:n.actor},'notifs');else go('feed');
+ }
+ async function notifs(){
+@@ -345,7 +349,7 @@ async function notifs(){
+ }
+ 
+ async function openProfile(id,back){
+-  clearInterval(poll);curChat=0;view='user';
++  stopVideos();clearInterval(poll);curChat=0;view='user';
+   const v=$('#v');v.innerHTML='<p class="muted">Loading\u2026</p>';
+   let u;try{u=await api('users/'+id)}catch(e){v.innerHTML=`<button class="ghost" id="bk" type="button">Back</button><p class="err">${esc(e.message)}</p>`;$('#bk').onclick=back;return}
+   const posts=await api('users/'+id+'/posts').catch(()=>[]),mine=u.id===me.id;
+@@ -389,6 +393,90 @@ async function people(back){
+     b.textContent='Following';b.classList.add('ghost');b.disabled=true});
+ }
+ 
++const stopVideos=()=>document.querySelectorAll('video').forEach(x=>x.pause());
++let rio=null;
++function observeReels(root){
++  if(rio)rio.disconnect();
++  rio=new IntersectionObserver(es=>es.forEach(e=>{const x=e.target;if(e.isIntersecting&&e.intersectionRatio>=.6)x.play().catch(()=>{});else x.pause()}),{threshold:[0,.6]});
++  root.querySelectorAll('video.rv').forEach(x=>rio.observe(x));
++}
++const reelCard=r=>`<div class="reel card" data-id="${r.id}"><div class="row"><button class="lnk row" data-prof="${r.user_id}" type="button"><span class="dot sm">${apic(r)}</span><b>${esc(r.name)}</b></button><span class="when">${ago(r.created)}</span></div>
++  <video class="rv" src="${r.url}" playsinline loop muted preload="metadata" aria-label="Reel by ${esc(r.name)}"></video>
++  ${r.caption?`<p class="cap">${esc(r.caption)}</p>`:''}
++  <div class="row" style="flex-wrap:wrap"><button class="ghost lk ${r.liked?'liked':''}" data-rlike="${r.id}" data-liked="${r.liked?1:0}" data-n="${r.likes}" type="button">${r.liked?'♥':'♡'} ${r.likes}</button>
++  <button class="ghost sm2" data-rcm="${r.id}" type="button">💬 ${r.comments}</button><button class="ghost sm2" data-rsh="${r.id}" type="button">↗ Share${r.shares?' · '+r.shares:''}</button>
++  <button class="ghost sm2" data-rmute type="button" aria-label="Toggle sound">🔇</button>
++  ${r.mine?`<button class="ghost sm2" data-rdel="${r.id}" type="button">Delete</button>`:`<button class="ghost sm2" data-rrep="${r.id}" type="button">Report</button>`}</div>
++  <div class="cm hide" id="rc${r.id}"></div></div>`;
++
++function wireReels(v,refresh){
++  v.querySelectorAll('[data-prof]').forEach(b=>b.onclick=()=>openProfile(+b.dataset.prof,refresh));
++  v.querySelectorAll('video.rv').forEach(x=>x.onclick=()=>x.paused?x.play():x.pause());
++  v.querySelectorAll('[data-rmute]').forEach(b=>b.onclick=()=>{const x=b.closest('.reel').querySelector('video');x.muted=!x.muted;b.textContent=x.muted?'🔇':'🔊'});
++  v.querySelectorAll('[data-rlike]').forEach(b=>b.onclick=async()=>{
++    const r=await api('reels/'+b.dataset.rlike+'/like','POST'),n=+b.dataset.n+(r.liked?1:0)-(b.dataset.liked==='1'?1:0);
++    b.dataset.liked=r.liked?'1':'0';b.dataset.n=n;b.textContent=(r.liked?'♥ ':'♡ ')+n;b.classList.toggle('liked',r.liked)});
++  v.querySelectorAll('[data-rcm]').forEach(b=>b.onclick=()=>{const box=document.getElementById('rc'+b.dataset.rcm);
++    if(!box.classList.toggle('hide'))loadComments(b.dataset.rcm,box,b,'reels','reel-comments')});
++  v.querySelectorAll('[data-rsh]').forEach(b=>b.onclick=async()=>{const url=location.origin+'/?reel='+b.dataset.rsh;
++    try{if(navigator.share)await navigator.share({title:'Spark reel',text:'Watch this reel on Spark',url});
++      else{await navigator.clipboard.writeText(url);b.textContent='Link copied'}
++      const r=await api('reels/'+b.dataset.rsh+'/share','POST');setTimeout(()=>{b.textContent='↗ Share · '+r.shares},1200)}
++    catch(e){if(e.name!=='AbortError')alert('Couldn\u2019t share. Copy this link: '+url)}});
++  v.querySelectorAll('[data-rdel]').forEach(b=>b.onclick=async()=>{if(confirm('Delete this reel?')){await api('reels/'+b.dataset.rdel,'DELETE');refresh()}});
++  v.querySelectorAll('[data-rrep]').forEach(b=>b.onclick=async()=>{const reason=prompt('What\u2019s the problem with this reel?');
++    if(reason===null)return;await api('reels/'+b.dataset.rrep+'/report','POST',{reason});refresh()});
++  observeReels(v);
++}
++
++const putFile=(url,f,onp)=>new Promise((ok,no)=>{const x=new XMLHttpRequest();x.open('PUT',url);x.setRequestHeader('Content-Type',f.type);
++  x.upload.onprogress=e=>{if(e.lengthComputable)onp(Math.round(e.loaded/e.total*100))};
++  x.onload=()=>x.status>=200&&x.status<300?ok():no(new Error('Upload failed. Check the storage settings.'));
++  x.onerror=()=>no(new Error('Upload failed. Check your connection and the storage CORS settings.'));x.send(f)});
++
++async function uploadReel(f,status){
++  if(!['video/mp4','video/quicktime','video/webm'].includes(f.type))throw new Error('Use an MP4, MOV or WebM video.');
++  if(f.size>50*1024*1024)throw new Error('Videos can be up to 50 MB.');
++  const dur=await new Promise((ok,no)=>{const x=document.createElement('video');x.preload='metadata';
++    x.onloadedmetadata=()=>{URL.revokeObjectURL(x.src);ok(x.duration)};x.onerror=()=>no(new Error('Couldn\u2019t read that video. Try an MP4.'));x.src=URL.createObjectURL(f)});
++  if(!(dur>0)||dur>60)throw new Error(`Reels can be up to 60 seconds. Yours is ${Math.round(dur)} seconds.`);
++  const caption=prompt('Add a caption (optional)')??'';
++  status.textContent='Starting upload\u2026';
++  const {id,url}=await api('reels/upload-url','POST',{type:f.type,size:f.size,duration:dur,caption});
++  await putFile(url,f,p=>status.textContent=`Uploading ${p}%`);
++  status.textContent='Finishing\u2026';
++  await api('reels/'+id+'/complete','POST');
++}
++
++async function reels(){
++  const v=$('#v');v.innerHTML='<p class="muted">Loading\u2026</p>';
++  const d=await api('reels');
++  if(!d.enabled){v.innerHTML='<div class="card"><h2>Reels aren\u2019t set up yet</h2><p class="muted">The site owner needs to connect video storage first.</p></div>';return}
++  v.innerHTML=`<div class="row sp" style="margin-bottom:6px"><b>Reels</b><span><input id="rf" type="file" accept="video/mp4,video/quicktime,video/webm" hidden><button class="go sm2" id="rup" type="button">+ New reel</button></span></div>
++   <p class="err" id="re"></p>${d.items.map(reelCard).join('')||'<div class="card"><h2>No reels yet</h2><p class="muted">Be the first to post one. Up to 60 seconds.</p></div>'}`;
++  $('#rup').onclick=()=>$('#rf').click();
++  $('#rf').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;const st=$('#re');st.className='err';
++    try{await uploadReel(f,st);reels()}catch(er){st.className='err';st.textContent=er.message}};
++  wireReels(v,reels);
++}
++
++async function openReel(id,back){
++  stopVideos();clearInterval(poll);view='reel';
++  const v=$('#v');v.innerHTML='<p class="muted">Loading\u2026</p>';
++  let r;try{r=await api('reels/'+id)}catch{v.innerHTML='<button class="ghost" id="bk" type="button">Back</button><div class="card"><h2>This reel isn\u2019t available</h2><p class="muted">It may have been removed.</p></div>';$('#bk').onclick=back;return}
++  v.innerHTML=`<div class="row sp"><button class="ghost" id="bk" type="button">Back</button><span></span></div>${reelCard(r)}`;
++  $('#bk').onclick=back;wireReels(v,()=>openReel(id,back));
++}
++
++async function aReels(){
++  const list=await api('admin/reels'),av=$('#av');
++  av.innerHTML=list.map(r=>`<div class="card"><small class="muted">${r.reports} report${r.reports==1?'':'s'} · ${esc(r.name)} · ${ago(r.created)}</small>${r.caption?`<p class="cap">${esc(r.caption)}</p>`:''}
++   <video class="rv" src="${r.url}" controls playsinline preload="metadata"></video><p class="muted"><b>Reasons:</b> ${esc(r.reasons||'none given')}</p>
++   <div class="row" style="flex-wrap:wrap"><button class="sm2" data-a="rmreel" data-p="${r.id}" type="button">Remove reel</button><button class="ghost sm2" data-a="disreel" data-p="${r.id}" type="button">Dismiss</button>
++   ${r.author_status==='active'?uActs(r.user_id,'active'):'<small class="muted">Author '+r.author_status+'</small>'}</div></div>`).join('')||'<p class="muted">No reported reels.</p>';
++  wireAdmin(av);
++}
++
+ function when(t){const d=new Date(t),n=new Date();
+   return d.toDateString()===n.toDateString()?d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}):d.toLocaleDateString([],{month:'short',day:'numeric'})}
+ 
+@@ -466,6 +554,8 @@ function profile(){
+   $('#lo').onclick=async()=>{if(es){es.close();es=null}unread=0;await api('logout','POST');me=null;queue=[];landing('login')};
+ }
+ 
+-async function boot(){try{me=await api('me');go(me.gender?'discover':'profile');startNotifs()}catch(e){landing();if(/suspended|banned/i.test(e.message))$('#m').textContent=e.message}}
++async function boot(){try{me=await api('me');const rid=new URLSearchParams(location.search).get('reel');
++    if(rid){history.replaceState({},'',location.pathname);shell('reels');openReel(+rid,()=>go('reels'))}else go(me.gender?'discover':'profile');
++    startNotifs()}catch(e){landing();if(/suspended|banned/i.test(e.message))$('#m').textContent=e.message}}
+ boot();
+ </script></body></html>
+diff --git a/server.js b/server.js
+index 39f750a..d5632e9 100644
+--- a/server.js
++++ b/server.js
+@@ -52,7 +52,14 @@ CREATE TABLE IF NOT EXISTS notifications(id SERIAL PRIMARY KEY, user_id INT NOT
+ CREATE INDEX IF NOT EXISTS notifications_user ON notifications(user_id, is_read, created DESC);
+ CREATE TABLE IF NOT EXISTS follows(follower_id INT NOT NULL, followee_id INT NOT NULL, created TIMESTAMPTZ DEFAULT now(),
+   PRIMARY KEY(follower_id, followee_id), CHECK (follower_id <> followee_id));
+-CREATE INDEX IF NOT EXISTS follows_followee ON follows(followee_id);`;
++CREATE INDEX IF NOT EXISTS follows_followee ON follows(followee_id);
++CREATE TABLE IF NOT EXISTS reels(id SERIAL PRIMARY KEY, user_id INT NOT NULL, caption TEXT NOT NULL DEFAULT '', s3_key TEXT NOT NULL, mime TEXT,
++  size INT, duration REAL, status TEXT NOT NULL DEFAULT 'pending', shares INT NOT NULL DEFAULT 0, created TIMESTAMPTZ DEFAULT now());
++CREATE TABLE IF NOT EXISTS reel_likes(reel_id INT REFERENCES reels(id) ON DELETE CASCADE, user_id INT, PRIMARY KEY(reel_id, user_id));
++CREATE TABLE IF NOT EXISTS reel_comments(id SERIAL PRIMARY KEY, reel_id INT REFERENCES reels(id) ON DELETE CASCADE, user_id INT NOT NULL,
++  body TEXT NOT NULL, created TIMESTAMPTZ DEFAULT now());
++CREATE TABLE IF NOT EXISTS reel_reports(reel_id INT REFERENCES reels(id) ON DELETE CASCADE, by_id INT, reason TEXT DEFAULT '',
++  resolved BOOLEAN NOT NULL DEFAULT false, created TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(reel_id, by_id));`;
+ 
+ const PUB = `id, name, gender, course, bio, date_part('year', age(dob))::int AS age, (photo IS NOT NULL) AS has_photo, photo_v`;
+ const wrap = fn => (req, res) => fn(req, res).catch(e => { console.error(e); res.status(500).json({ error: 'Something went wrong.' }); });
+@@ -411,11 +418,11 @@ async function notify(user, actor, type, { post = null, body = '' } = {}) {
+     let n;
+     if (type === 'message')
+       [n] = await q(`UPDATE notifications SET body=$3, cnt=cnt+1, created=now() WHERE user_id=$1 AND actor_id=$2 AND type='message' AND NOT is_read RETURNING id`, [user, actor, body]);
+-    else if (type === 'like' || type === 'match' || type === 'follow')
++    else if (type === 'like' || type === 'match' || type === 'follow' || type === 'reel_like')
+       [n] = await q(`INSERT INTO notifications(user_id,actor_id,type,post_id,body) SELECT $1,$2,$3,$4,$5
+         WHERE NOT EXISTS(SELECT 1 FROM notifications WHERE user_id=$1 AND actor_id=$2 AND type=$3 AND post_id IS NOT DISTINCT FROM $4)
+         RETURNING id`, [user, actor, type, post, body]);
+-    if (!n && type !== 'like' && type !== 'match' && type !== 'follow')
++    if (!n && type !== 'like' && type !== 'match' && type !== 'follow' && type !== 'reel_like')
+       [n] = await q('INSERT INTO notifications(user_id,actor_id,type,post_id,body) VALUES($1,$2,$3,$4,$5) RETURNING id', [user, actor, type, post, body]);
+     if (n) await push(user, n.id);
+   } catch (e) { console.error('notify failed', e.message); }
+@@ -456,6 +463,127 @@ app.post('/api/notifications/:id/read', auth, wrap(async (req, res) => {
+   await push(req.user.id); res.json({ ok: true });
+ }));
+ 
++const REELS_ON = !!(process.env.S3_BUCKET && process.env.S3_ACCESS_KEY_ID && process.env.S3_SECRET_ACCESS_KEY);
++const BUCKET = process.env.S3_BUCKET;
++const MAX_REEL_BYTES = 50 * 1024 * 1024, MAX_REEL_SECONDS = 60;
++const VIDEO_TYPES = { 'video/mp4': 'mp4', 'video/quicktime': 'mov', 'video/webm': 'webm' };
++let s3, S3 = {};
++if (REELS_ON) {
++  S3 = { ...require('@aws-sdk/client-s3'), ...require('@aws-sdk/s3-request-presigner') };
++  s3 = new S3.S3Client({ region: process.env.S3_REGION || 'auto', endpoint: process.env.S3_ENDPOINT || undefined,
++    forcePathStyle: !!process.env.S3_ENDPOINT,
++    credentials: { accessKeyId: process.env.S3_ACCESS_KEY_ID, secretAccessKey: process.env.S3_SECRET_ACCESS_KEY } });
++}
++const putUrl = (key, type) => S3.getSignedUrl(s3, new S3.PutObjectCommand({ Bucket: BUCKET, Key: key, ContentType: type }), { expiresIn: 600 });
++const getUrl = key => S3.getSignedUrl(s3, new S3.GetObjectCommand({ Bucket: BUCKET, Key: key }), { expiresIn: 7200 });
++const delObj = key => { if (s3) s3.send(new S3.DeleteObjectCommand({ Bucket: BUCKET, Key: key })).catch(e => console.error('s3 delete', e.message)); };
++
++const REELQ = `SELECT r.id, r.user_id, r.caption, r.created, r.s3_key, r.duration, r.shares, u.name,
++  (u.photo IS NOT NULL) AS has_photo, u.photo_v, (r.user_id=$1) AS mine,
++  (SELECT COUNT(*)::int FROM reel_likes l WHERE l.reel_id=r.id) AS likes,
++  EXISTS(SELECT 1 FROM reel_likes l WHERE l.reel_id=r.id AND l.user_id=$1) AS liked,
++  (SELECT COUNT(*)::int FROM reel_comments c WHERE c.reel_id=r.id) AS comments
++  FROM reels r JOIN users u ON u.id=r.user_id AND u.status='active'
++  WHERE r.status='ready'
++  AND NOT EXISTS(SELECT 1 FROM blocks WHERE (by_id=$1 AND target=r.user_id) OR (by_id=r.user_id AND target=$1))
++  AND NOT EXISTS(SELECT 1 FROM reel_reports x WHERE x.reel_id=r.id AND x.by_id=$1)`;
++const reelRow = (me, id) => q(REELQ + ' AND r.id=$2', [me, id]).then(r => r[0]);
++const withUrls = rows => Promise.all(rows.map(async ({ s3_key, ...r }) => ({ ...r, url: await getUrl(s3_key) })));
++
++app.get('/api/reels', auth, wrap(async (req, res) => {
++  if (!REELS_ON) return res.json({ enabled: false, items: [] });
++  res.json({ enabled: true, items: await withUrls(await q(REELQ + ' ORDER BY r.id DESC LIMIT 20', [req.user.id])) });
++}));
++
++app.post('/api/reels/upload-url', rateLimit({ windowMs: 60 * 60 * 1000, max: 10 }), auth, wrap(async (req, res) => {
++  if (!REELS_ON) return res.status(503).json({ error: 'Reels aren\u2019t set up yet.' });
++  const type = String(req.body.type || ''), size = +req.body.size, dur = +req.body.duration, ext = VIDEO_TYPES[type];
++  if (!ext) return res.status(400).json({ error: 'Use an MP4, MOV or WebM video.' });
++  if (!(size > 0) || size > MAX_REEL_BYTES) return res.status(400).json({ error: 'Videos can be up to 50 MB.' });
++  if (!(dur > 0) || dur > MAX_REEL_SECONDS + 1) return res.status(400).json({ error: `Reels can be up to ${MAX_REEL_SECONDS} seconds.` });
++  const key = `reels/${req.user.id}/${require('crypto').randomUUID()}.${ext}`;
++  const [r] = await q('INSERT INTO reels(user_id,caption,s3_key,mime,size,duration) VALUES($1,$2,$3,$4,$5,$6) RETURNING id',
++    [req.user.id, clean(req.body.caption, 300), key, type, Math.round(size), dur]);
++  res.json({ id: r.id, url: await putUrl(key, type) });
++}));
++
++app.post('/api/reels/:id/complete', auth, wrap(async (req, res) => {
++  const id = +req.params.id || 0;
++  const [r] = await q(`SELECT * FROM reels WHERE id=$1 AND user_id=$2 AND status='pending'`, [id, req.user.id]);
++  if (!r) return res.sendStatus(404);
++  let ok = false;
++  try {
++    const h = await s3.send(new S3.HeadObjectCommand({ Bucket: BUCKET, Key: r.s3_key }));
++    ok = h.ContentLength > 0 && h.ContentLength <= MAX_REEL_BYTES && String(h.ContentType || '').startsWith('video/');
++  } catch {}
++  if (!ok) {
++    await q('DELETE FROM reels WHERE id=$1', [id]); delObj(r.s3_key);
++    return res.status(400).json({ error: 'The upload didn\u2019t go through, or the file is too large. Try again.' });
++  }
++  await q(`UPDATE reels SET status='ready' WHERE id=$1`, [id]);
++  res.json({ id });
++}));
++
++app.get('/api/reels/:id', auth, wrap(async (req, res) => {
++  if (!REELS_ON) return res.sendStatus(404);
++  const r = await reelRow(req.user.id, +req.params.id || 0);
++  if (!r) return res.sendStatus(404);
++  res.json((await withUrls([r]))[0]);
++}));
++
++app.post('/api/reels/:id/like', auth, wrap(async (req, res) => {
++  const id = +req.params.id || 0, me = req.user.id, r = await reelRow(me, id);
++  if (!r) return res.sendStatus(404);
++  const d = await q('DELETE FROM reel_likes WHERE reel_id=$1 AND user_id=$2 RETURNING 1', [id, me]);
++  if (!d.length) { await q('INSERT INTO reel_likes VALUES($1,$2)', [id, me]); notify(r.user_id, me, 'reel_like', { post: id }); }
++  res.json({ liked: !d.length });
++}));
++
++app.post('/api/reels/:id/share', auth, wrap(async (req, res) => {
++  const id = +req.params.id || 0;
++  if (!(await reelRow(req.user.id, id))) return res.sendStatus(404);
++  const [r] = await q('UPDATE reels SET shares=shares+1 WHERE id=$1 RETURNING shares', [id]);
++  res.json({ shares: r.shares });
++}));
++
++app.get('/api/reels/:id/comments', auth, wrap(async (req, res) => {
++  const id = +req.params.id || 0;
++  if (!(await reelRow(req.user.id, id))) return res.sendStatus(404);
++  res.json(await q(`SELECT c.id, c.user_id, c.body, c.created, u.name, (u.photo IS NOT NULL) AS has_photo, u.photo_v,
++      (c.user_id=$1 OR r.user_id=$1) AS can_delete
++    FROM reel_comments c JOIN users u ON u.id=c.user_id AND u.status='active' JOIN reels r ON r.id=c.reel_id
++    WHERE c.reel_id=$2 AND NOT EXISTS(SELECT 1 FROM blocks WHERE (by_id=$1 AND target=c.user_id) OR (by_id=c.user_id AND target=$1))
++    ORDER BY c.id LIMIT 200`, [req.user.id, id]));
++}));
++
++app.post('/api/reels/:id/comments', rateLimit({ windowMs: 60000, max: 20 }), auth, wrap(async (req, res) => {
++  const id = +req.params.id || 0, body = clean(req.body.body, 300);
++  if (!body) return res.status(400).json({ error: 'Write a comment first.' });
++  const r = await reelRow(req.user.id, id);
++  if (!r) return res.sendStatus(404);
++  await q('INSERT INTO reel_comments(reel_id,user_id,body) VALUES($1,$2,$3)', [id, req.user.id, body]);
++  notify(r.user_id, req.user.id, 'reel_comment', { post: id, body: body.slice(0, 80) });
++  res.json({ ok: true });
++}));
++
++app.delete('/api/reel-comments/:id', auth, wrap(async (req, res) => {
++  await q('DELETE FROM reel_comments c USING reels r WHERE c.id=$1 AND r.id=c.reel_id AND (c.user_id=$2 OR r.user_id=$2)', [+req.params.id || 0, req.user.id]);
++  res.json({ ok: true });
++}));
++
++app.delete('/api/reels/:id', auth, wrap(async (req, res) => {
++  const [r] = await q('DELETE FROM reels WHERE id=$1 AND user_id=$2 RETURNING s3_key', [+req.params.id || 0, req.user.id]);
++  if (r) delObj(r.s3_key);
++  res.json({ ok: true });
++}));
++
++app.post('/api/reels/:id/report', auth, wrap(async (req, res) => {
++  const id = +req.params.id || 0;
++  if (!(await reelRow(req.user.id, id))) return res.sendStatus(404);
++  await q('INSERT INTO reel_reports(reel_id,by_id,reason) VALUES($1,$2,$3) ON CONFLICT DO NOTHING', [id, req.user.id, clean(req.body.reason, 300)]);
++  res.json({ ok: true });
++}));
++
+ app.get('/api/search', rateLimit({ windowMs: 60000, max: 60 }), auth, wrap(async (req, res) => {
+   const term = clean(req.query.q, 60), type = req.query.type, me = req.user.id;
+   if (term.length < 2) return res.json({ students: [], posts: [] });
+@@ -551,9 +679,31 @@ app.get('/api/admin/post-image/:id', ...admin, wrap(async (req, res) => {
+   res.send(p.image);
+ }));
+ 
++app.get('/api/admin/reels', ...admin, wrap(async (req, res) => {
++  if (!REELS_ON) return res.json([]);
++  const rows = await q(`SELECT r.id, r.user_id, r.caption, r.created, r.s3_key, u.name, u.status AS author_status,
++      COUNT(x.by_id)::int AS reports, string_agg(NULLIF(x.reason, ''), ' | ') AS reasons
++    FROM reels r JOIN users u ON u.id=r.user_id JOIN reel_reports x ON x.reel_id=r.id AND NOT x.resolved
++    WHERE r.status='ready' GROUP BY r.id, u.name, u.status ORDER BY MAX(x.created) DESC LIMIT 50`);
++  res.json(await withUrls(rows));
++}));
++
++app.delete('/api/admin/reels/:id', ...admin, wrap(async (req, res) => {
++  const [r] = await q('DELETE FROM reels WHERE id=$1 RETURNING s3_key, user_id', [+req.params.id || 0]);
++  if (r) { delObj(r.s3_key); await logAct(req.user.id, 'remove_reel', r.user_id, null, 'reel ' + req.params.id); }
++  res.json({ ok: true });
++}));
++
++app.post('/api/admin/reels/:id/dismiss', ...admin, wrap(async (req, res) => {
++  await q('UPDATE reel_reports SET resolved=true WHERE reel_id=$1', [+req.params.id || 0]);
++  await logAct(req.user.id, 'dismiss_reel_report', null, null, 'reel ' + req.params.id); res.json({ ok: true });
++}));
++
+ const purge = () => {
+   q(`DELETE FROM posts WHERE is_story AND created < now() - interval '24 hours'`).catch(console.error);
+   q(`DELETE FROM notifications WHERE created < now() - interval '30 days'`).catch(console.error);
++  q(`DELETE FROM reels WHERE status='pending' AND created < now() - interval '1 hour' RETURNING s3_key`)
++    .then(rs => rs.forEach(r => delObj(r.s3_key))).catch(console.error);
+ };
+ 
+ app.post('/api/photo', auth, express.raw({ type: 'image/jpeg', limit: '600kb' }), wrap(async (req, res) => {

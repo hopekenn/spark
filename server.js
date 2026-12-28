@@ -62,7 +62,13 @@ CREATE TABLE IF NOT EXISTS reel_likes(reel_id INT REFERENCES reels(id) ON DELETE
 CREATE TABLE IF NOT EXISTS reel_comments(id SERIAL PRIMARY KEY, reel_id INT REFERENCES reels(id) ON DELETE CASCADE, user_id INT NOT NULL,
   body TEXT NOT NULL, created TIMESTAMPTZ DEFAULT now());
 CREATE TABLE IF NOT EXISTS reel_reports(reel_id INT REFERENCES reels(id) ON DELETE CASCADE, by_id INT, reason TEXT DEFAULT '',
-  resolved BOOLEAN NOT NULL DEFAULT false, created TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(reel_id, by_id));`;
+  resolved BOOLEAN NOT NULL DEFAULT false, created TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(reel_id, by_id));
+ALTER TABLE posts ADD COLUMN IF NOT EXISTS is_poll BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE posts ADD COLUMN IF NOT EXISTS poll_ends TIMESTAMPTZ;
+CREATE TABLE IF NOT EXISTS poll_options(id SERIAL PRIMARY KEY, post_id INT NOT NULL REFERENCES posts(id) ON DELETE CASCADE, text TEXT NOT NULL, pos INT NOT NULL);
+CREATE TABLE IF NOT EXISTS poll_votes(post_id INT NOT NULL REFERENCES posts(id) ON DELETE CASCADE, user_id INT NOT NULL,
+  option_id INT NOT NULL REFERENCES poll_options(id) ON DELETE CASCADE, PRIMARY KEY(post_id, user_id));
+CREATE INDEX IF NOT EXISTS poll_votes_option ON poll_votes(option_id);`;
 
 const PUB = `id, name, gender, course, bio, date_part('year', age(dob))::int AS age, (photo IS NOT NULL) AS has_photo, photo_v`;
 const wrap = fn => (req, res) => fn(req, res).catch(e => { console.error(e); res.status(500).json({ error: 'Something went wrong.' }); });
@@ -232,7 +238,10 @@ const POSTQ = `SELECT p.id, p.user_id, p.caption, p.created, (p.image IS NOT NUL
   (SELECT COUNT(*)::int FROM likes l WHERE l.post_id=p.id) AS likes,
   EXISTS(SELECT 1 FROM likes l WHERE l.post_id=p.id AND l.user_id=$1) AS liked,
   (SELECT COUNT(*)::int FROM comments c WHERE c.post_id=p.id) AS comments,
-  EXISTS(SELECT 1 FROM saves s WHERE s.post_id=p.id AND s.user_id=$1) AS saved, p.edited_at
+  EXISTS(SELECT 1 FROM saves s WHERE s.post_id=p.id AND s.user_id=$1) AS saved, p.edited_at, p.is_poll, p.poll_ends,
+  CASE WHEN p.is_poll THEN (SELECT json_agg(json_build_object('id', o.id, 'text', o.text,
+    'votes', (SELECT COUNT(*)::int FROM poll_votes v WHERE v.option_id=o.id)) ORDER BY o.pos) FROM poll_options o WHERE o.post_id=p.id) END AS options,
+  (SELECT v.option_id FROM poll_votes v WHERE v.post_id=p.id AND v.user_id=$1) AS my_vote
   FROM posts p JOIN users u ON u.id=p.user_id AND u.status='active'
   WHERE p.is_story=$2 AND NOT EXISTS(SELECT 1 FROM blocks WHERE (by_id=$1 AND target=p.user_id) OR (by_id=p.user_id AND target=$1))
   AND NOT EXISTS(SELECT 1 FROM post_reports r WHERE r.post_id=p.id AND r.by_id=$1)`;
@@ -248,6 +257,18 @@ app.get('/api/stories', auth, wrap(async (req, res) => res.json(await q(
 
 app.post('/api/posts', auth, postLimiter, wrap(async (req, res) => {
   const caption = clean(req.body.caption, 300), story = !!req.body.story;
+  if (req.body.poll) {
+    const raw = Array.isArray(req.body.poll.options) ? req.body.poll.options : [];
+    const opts = [...new Set(raw.map(o => clean(o, 60)).filter(Boolean))].slice(0, 5);
+    const hours = [0, 24, 72, 168].includes(+req.body.poll.hours) ? +req.body.poll.hours : 24;
+    if (!caption) return res.status(400).json({ error: 'Ask a question first.' });
+    if (opts.length < 2) return res.status(400).json({ error: 'Add at least 2 different options.' });
+    const [p] = await q(`WITH p AS (INSERT INTO posts(user_id, caption, is_poll, poll_ends)
+        VALUES($1, $2, true, CASE WHEN $3::int > 0 THEN now() + ($3::int::text || ' hours')::interval END) RETURNING id)
+      INSERT INTO poll_options(post_id, text, pos) SELECT p.id, t.text, t.ord - 1 FROM p, unnest($4::text[]) WITH ORDINALITY AS t(text, ord)
+      RETURNING post_id`, [req.user.id, caption, hours, opts]);
+    return res.json({ id: p.post_id });
+  }
   let image = null;
   if (req.body.image) {
     const m = /^data:image\/jpeg;base64,([A-Za-z0-9+/=]+)$/.exec(String(req.body.image));
@@ -308,9 +329,21 @@ app.post('/api/posts/:id/save', auth, wrap(async (req, res) => {
   res.json({ saved: !d.length });
 }));
 
+app.post('/api/posts/:id/vote', auth, wrap(async (req, res) => {
+  const id = +req.params.id || 0, me = req.user.id, opt = +req.body.option || 0;
+  if (!(await visible(me, id))) return res.sendStatus(404);
+  const [ok] = await q(`SELECT 1 AS ok FROM posts p JOIN poll_options o ON o.post_id=p.id
+    WHERE p.id=$1 AND p.is_poll AND o.id=$2 AND (p.poll_ends IS NULL OR p.poll_ends > now())`, [id, opt]);
+  if (!ok) return res.status(400).json({ error: 'This poll is closed, or that option doesn\u2019t exist.' });
+  await q('INSERT INTO poll_votes VALUES($1,$2,$3) ON CONFLICT (post_id,user_id) DO UPDATE SET option_id=$3', [id, me, opt]);
+  const options = await q(`SELECT o.id, o.text, (SELECT COUNT(*)::int FROM poll_votes v WHERE v.option_id=o.id) AS votes
+    FROM poll_options o WHERE o.post_id=$1 ORDER BY o.pos`, [id]);
+  res.json({ options, my_vote: opt });
+}));
+
 app.put('/api/posts/:id', auth, wrap(async (req, res) => {
   const r = await q(`UPDATE posts SET edited_at = CASE WHEN caption<>$1 THEN now() ELSE edited_at END, caption=$1
-    WHERE id=$2 AND user_id=$3 AND NOT is_story AND (image IS NOT NULL OR $1<>'') RETURNING id`,
+    WHERE id=$2 AND user_id=$3 AND NOT is_story AND NOT is_poll AND (image IS NOT NULL OR $1<>'') RETURNING id`,
     [clean(req.body.caption, 300), +req.params.id, req.user.id]);
   if (!r.length) return res.status(400).json({ error: 'Couldn\u2019t save. A post needs text or a photo.' });
   res.json({ ok: true });

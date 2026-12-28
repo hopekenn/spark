@@ -61,6 +61,11 @@ button.go{background:var(--lime);color:var(--ink);box-shadow:0 0 24px #C6FF3D55}
 .lnk{background:none;box-shadow:none;padding:0;color:var(--txt);font-weight:700;gap:10px;text-align:left}
 .sug{min-width:150px;text-align:center;margin:0;display:flex;flex-direction:column;align-items:center;gap:6px;padding:14px}.dot.big2{width:64px;height:64px;font-size:1.4rem}
 .rv{width:100%;max-height:70vh;background:#000;border-radius:14px;margin:8px 0;display:block;cursor:pointer}
+.poll{display:flex;flex-direction:column;gap:8px;margin:10px 0}.poll input{margin:0}
+.opt{position:relative;overflow:hidden;text-align:left;background:var(--ink);color:var(--txt);border:2px solid var(--line);box-shadow:none;font-weight:600;padding:12px 14px;display:flex;justify-content:space-between;gap:10px}
+.opt:hover{border-color:var(--vio)}.opt.mine{border-color:var(--lime)}.opt:disabled{cursor:default;filter:none;opacity:1}
+.opt .bar{position:absolute;inset:0 auto 0 0;background:#7B2FFF66;z-index:0;transition:width .3s}.opt .ot,.opt .pc{position:relative;z-index:1}
+.cap.q{font-weight:800;font-size:1.15rem}
 .hide{display:none}
 @media(max-width:760px){.hero{grid-template-columns:1fr;padding-top:10px}.stage{display:none}}
 </style></head><body><div class="wrap" id="root"></div>
@@ -132,11 +137,11 @@ async function shrink(f,max=1080){
   return c.toDataURL('image/jpeg',.8)}
 
 const postCard=p=>`<div class="card post"><div class="row"><button class="lnk row" data-prof="${p.user_id}" type="button"><span class="dot sm">${apic(p)}</span><b>${esc(p.name)}</b></button><span class="when">${ago(p.created)}${p.edited_at?' · edited':''}</span></div>
-  <p class="cap ${p.caption?'':'hide'}">${esc(p.caption)}</p>${p.has_image?`<img class="pimg" loading="lazy" alt="Post photo" src="/api/post-image/${p.id}">`:''}
+  <p class="cap ${p.caption?'':'hide'} ${p.is_poll?'q':''}">${esc(p.caption)}</p>${p.has_image?`<img class="pimg" loading="lazy" alt="Post photo" src="/api/post-image/${p.id}">`:''}${p.is_poll?pollHtml(p):''}
   <div class="row sp" style="flex-wrap:wrap"><span class="row"><button class="ghost lk ${p.liked?'liked':''}" data-like="${p.id}" data-liked="${p.liked?1:0}" data-n="${p.likes}" type="button">${p.liked?'♥':'♡'} ${p.likes}</button>
   <button class="ghost sm2" data-cm="${p.id}" type="button" aria-label="Comments">💬 ${p.comments}</button>
   <button class="ghost sm2 ${p.saved?'liked':''}" data-save="${p.id}" type="button">${p.saved?'Saved':'Save'}</button></span>
-  <span class="row">${p.mine?`<button class="ghost sm2" data-edit="${p.id}" type="button">Edit</button><button class="ghost sm2" data-del="${p.id}" type="button">Delete</button>`:`<button class="ghost sm2" data-rep="${p.id}" type="button">Report</button>`}</span></div>
+  <span class="row">${p.mine?`${p.is_poll?'':`<button class="ghost sm2" data-edit="${p.id}" type="button">Edit</button>`}<button class="ghost sm2" data-del="${p.id}" type="button">Delete</button>`:`<button class="ghost sm2" data-rep="${p.id}" type="button">Report</button>`}</span></div>
   <div class="cm hide" id="cm${p.id}"></div></div>`;
 
 function viewStories(list,i){
@@ -169,6 +174,7 @@ async function loadComments(pid,box,btn,base='posts',del='comments'){
 }
 
 function wirePosts(v,refresh,inSaved){
+  v.querySelectorAll('.poll').forEach(wirePoll);
   v.querySelectorAll('[data-prof]').forEach(b=>b.onclick=()=>{const k=view;openProfile(+b.dataset.prof,()=>go(k))});
   v.querySelectorAll('[data-like]').forEach(b=>b.onclick=async()=>{
     const r=await api('posts/'+b.dataset.like+'/like','POST'),n=+b.dataset.n+(r.liked?1:0)-(b.dataset.liked==='1'?1:0);
@@ -206,15 +212,24 @@ async function feed(){
    <input id="stf" type="file" accept="image/*" hidden>
    ${sug.length?`<div class="row sp" style="margin:4px 0"><b>People to follow</b><button class="ghost sm2" id="sall" type="button">See all</button></div><div class="stories">${sug.slice(0,8).map(u=>`<div class="card sug"><button class="lnk" data-prof="${u.id}" type="button" style="display:flex;flex-direction:column;align-items:center"><span class="dot big2">${pic(u)}</span><b>${esc(u.name)}</b></button><small class="muted">${esc(u.reason)}</small><button class="sm2" data-fol="${u.id}" type="button">Follow</button></div>`).join('')}</div>`:''}
    <div class="card"><textarea id="cap" rows="2" maxlength="300" placeholder="What\u2019s happening on campus?"></textarea>
-   <img id="pv" class="pimg hide" alt="Photo preview"><p class="err" id="fe"></p>
-   <div class="row sp"><span><input id="pf" type="file" accept="image/*" hidden><button class="ghost" id="pk" type="button">Add photo</button></span><button class="go" id="pb">Post</button></div></div>
+   <img id="pv" class="pimg hide" alt="Photo preview"><div id="pollbox" class="hide"></div><p class="err" id="fe"></p>
+   <div class="row sp"><span><input id="pf" type="file" accept="image/*" hidden><button class="ghost" id="pk" type="button">Add photo</button> <button class="ghost" id="pl" type="button">Poll</button></span><button class="go" id="pb">Post</button></div></div>
    <div class="row sp" style="margin:6px 0"><div class="tabs" id="fs">${[['following','Following'],['everyone','Everyone']].map(([k,l])=>`<button data-k="${k}" type="button" class="${k==fscope?'on':''}">${l}</button>`).join('')}</div><button class="ghost sm2" id="svd" type="button">Saved posts</button></div>
    ${posts.map(postCard).join('')||`<div class="card"><h2>No posts yet</h2><p class="muted">${fscope==='following'?'Follow people from Search or from their posts to fill this feed.':'Be the first to post something.'}</p></div>`}`;
   let img=null;
+  let poll=false;const pbox=$('#pollbox');
+  $('#pl').onclick=()=>{poll=!poll;pbox.classList.toggle('hide',!poll);$('#pk').classList.toggle('hide',poll);
+    $('#cap').placeholder=poll?'Ask a question':'What\u2019s happening on campus?';$('#pl').textContent=poll?'Cancel poll':'Poll';
+    if(poll&&!pbox.children.length){
+      pbox.innerHTML=`<div id="pops" class="poll"></div><div class="row" style="flex-wrap:wrap"><button class="ghost sm2" id="pao" type="button">+ Add option</button>
+        <select id="ph" aria-label="Poll length" style="width:auto;margin:0"><option value="24">Ends in 24 hours</option><option value="72">Ends in 3 days</option><option value="168">Ends in 7 days</option><option value="0">No end date</option></select></div>`;
+      const add=()=>{const n=$('#pops').children.length;if(n>=5)return;const i=document.createElement('input');
+        i.maxLength=60;i.placeholder='Option '+(n+1);i.setAttribute('aria-label','Option '+(n+1));$('#pops').appendChild(i)};
+      add();add();$('#pao').onclick=add}};
   $('#pk').onclick=()=>$('#pf').click();
   $('#pf').onchange=async e=>{const f=e.target.files[0];if(!f)return;
     try{img=await shrink(f);$('#pv').src=img;$('#pv').classList.remove('hide');$('#fe').textContent=''}catch(er){$('#fe').textContent=er.message}};
-  $('#pb').onclick=async()=>{try{await api('posts','POST',{caption:$('#cap').value,image:img});feed()}catch(e){$('#fe').textContent=e.message}};
+  $('#pb').onclick=async()=>{try{await api('posts','POST',poll?{caption:$('#cap').value,poll:{options:[...$('#pops').children].map(x=>x.value),hours:+$('#ph').value}}:{caption:$('#cap').value,image:img});feed()}catch(e){$('#fe').textContent=e.message}};
   $('#addst').onclick=()=>$('#stf').click();
   $('#stf').onchange=async e=>{const f=e.target.files[0];if(!f)return;
     try{await api('posts','POST',{story:true,image:await shrink(f)});feed()}catch(er){alert(er.message)}};
@@ -475,6 +490,20 @@ async function aReels(){
    <div class="row" style="flex-wrap:wrap"><button class="sm2" data-a="rmreel" data-p="${r.id}" type="button">Remove reel</button><button class="ghost sm2" data-a="disreel" data-p="${r.id}" type="button">Dismiss</button>
    ${r.author_status==='active'?uActs(r.user_id,'active'):'<small class="muted">Author '+r.author_status+'</small>'}</div></div>`).join('')||'<p class="muted">No reported reels.</p>';
   wireAdmin(av);
+}
+
+const endsIn=t=>{const m=(new Date(t)-Date.now())/6e4;return 'ends in '+(m<60?Math.max(1,Math.ceil(m))+' min':m<1440?Math.floor(m/60)+' h':Math.floor(m/1440)+' d')};
+const pollHtml=p=>{const opts=p.options||[],total=opts.reduce((a,o)=>a+o.votes,0),open=!p.poll_ends||new Date(p.poll_ends)>new Date(),show=!!p.my_vote||!open||p.mine;
+  return `<div class="poll" data-poll="${p.id}" data-ends="${p.poll_ends||''}" data-mine="${p.mine?1:0}">${opts.map(o=>{const pc=total?Math.round(o.votes*100/total):0;
+    return show?`<button class="opt ${o.id==p.my_vote?'mine':''}" data-vote="${o.id}" ${open?'':'disabled'} type="button"><span class="bar" style="width:${pc}%"></span><span class="ot">${esc(o.text)}${o.id==p.my_vote?' ✓':''}</span><span class="pc">${pc}%</span></button>`
+      :`<button class="opt" data-vote="${o.id}" type="button"><span class="ot">${esc(o.text)}</span></button>`}).join('')}
+    <small class="muted">${total} vote${total==1?'':'s'} · ${open?(p.poll_ends?endsIn(p.poll_ends):'no end date'):'closed'}${open&&p.my_vote?' · tap another option to change your vote':''}</small></div>`};
+function wirePoll(el){
+  el.querySelectorAll('[data-vote]').forEach(b=>b.onclick=async()=>{
+    try{const r=await api('posts/'+el.dataset.poll+'/vote','POST',{option:+b.dataset.vote});
+      const w=document.createElement('div');
+      w.innerHTML=pollHtml({id:+el.dataset.poll,options:r.options,my_vote:r.my_vote,poll_ends:el.dataset.ends||null,mine:el.dataset.mine==='1'});
+      const n=w.firstElementChild;el.replaceWith(n);wirePoll(n)}catch(e){alert(e.message)}});
 }
 
 function when(t){const d=new Date(t),n=new Date();
