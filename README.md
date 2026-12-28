@@ -18,3 +18,12 @@ Tables are created automatically on first start.
 ## Before launch
 - Email verification (right now anyone can sign up with any address that matches `ALLOWED_DOMAINS`)
 - Photos, password reset, an admin view of reports (`blocks` table has the reasons)
+
+## Admin
+Make yourself an admin by running this once in the Neon SQL editor (after signing up normally):
+
+```sql
+UPDATE users SET is_admin = true WHERE email = 'you@school.edu';
+```
+
+An **Admin** button then appears on your Me tab: stats, reports, users (search, suspend, ban, restore) and posts (remove). Every admin action is recorded in the `admin_log` table. Admins can't be suspended or banned from the app.
