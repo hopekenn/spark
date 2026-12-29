@@ -69,7 +69,14 @@ CREATE TABLE IF NOT EXISTS poll_options(id SERIAL PRIMARY KEY, post_id INT NOT N
 CREATE TABLE IF NOT EXISTS poll_votes(post_id INT NOT NULL REFERENCES posts(id) ON DELETE CASCADE, user_id INT NOT NULL,
   option_id INT NOT NULL REFERENCES poll_options(id) ON DELETE CASCADE, PRIMARY KEY(post_id, user_id));
 CREATE INDEX IF NOT EXISTS poll_votes_option ON poll_votes(option_id);
-ALTER TABLE users ADD COLUMN IF NOT EXISTS show_status BOOLEAN NOT NULL DEFAULT true;`;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS show_status BOOLEAN NOT NULL DEFAULT true;
+CREATE TABLE IF NOT EXISTS group_chats(id SERIAL PRIMARY KEY, name TEXT NOT NULL, created_by INT NOT NULL, created TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS group_members(group_id INT NOT NULL REFERENCES group_chats(id) ON DELETE CASCADE, user_id INT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'member', joined TIMESTAMPTZ DEFAULT now(), last_read_id INT NOT NULL DEFAULT 0, PRIMARY KEY(group_id, user_id));
+CREATE INDEX IF NOT EXISTS group_members_user ON group_members(user_id);
+CREATE TABLE IF NOT EXISTS group_messages(id SERIAL PRIMARY KEY, group_id INT NOT NULL REFERENCES group_chats(id) ON DELETE CASCADE, from_id INT,
+  body TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'text', created TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS group_messages_group ON group_messages(group_id, id);`;
 
 const PUB = `id, name, gender, course, bio, date_part('year', age(dob))::int AS age, (photo IS NOT NULL) AS has_photo, photo_v`;
 const wrap = fn => (req, res) => fn(req, res).catch(e => { console.error(e); res.status(500).json({ error: 'Something went wrong.' }); });
@@ -395,6 +402,126 @@ app.get('/api/suggestions', auth, wrap(async (req, res) => {
       : r.same_course ? 'Same course as you' : 'Suggested for you' })));
 }));
 
+const gtyping = new Map();
+const isMember = (gid, uid) => q('SELECT role FROM group_members WHERE group_id=$1 AND user_id=$2', [gid, uid]).then(r => r[0]);
+const sysMsg = (gid, text) => q(`INSERT INTO group_messages(group_id, from_id, body, kind) VALUES($1, NULL, $2, 'system')`, [gid, text]);
+const idList = a => [...new Set((Array.isArray(a) ? a : []).map(Number).filter(n => n > 0))];
+const eligibleSQL = `SELECT u.id, u.name, u.course, (u.photo IS NOT NULL) AS has_photo, u.photo_v FROM users u
+  WHERE u.status='active' AND u.id<>$1
+  AND (EXISTS(SELECT 1 FROM follows f WHERE f.follower_id=$1 AND f.followee_id=u.id) OR ${MATCH.replace(/\$2/g, 'u.id')})
+  AND NOT ${BLOCKED.replace(/\$2/g, 'u.id')}`;
+
+app.get('/api/groups/candidates', auth, wrap(async (req, res) => {
+  const gid = +req.query.group || 0;
+  res.json(gid
+    ? await q(eligibleSQL + ' AND u.id NOT IN (SELECT user_id FROM group_members WHERE group_id=$2) ORDER BY u.name LIMIT 200', [req.user.id, gid])
+    : await q(eligibleSQL + ' ORDER BY u.name LIMIT 200', [req.user.id]));
+}));
+
+app.get('/api/groups', auth, wrap(async (req, res) => {
+  res.json(await q(`SELECT g.id, g.name, (SELECT COUNT(*)::int FROM group_members m2 WHERE m2.group_id=g.id) AS members,
+      lm.body AS last, lm.kind AS last_kind, lm.created AS last_at, lu.name AS last_name,
+      (SELECT COUNT(*)::int FROM group_messages x WHERE x.group_id=g.id AND x.id>m.last_read_id AND x.kind='text' AND x.from_id<>$1) AS unread
+    FROM group_members m JOIN group_chats g ON g.id=m.group_id
+    LEFT JOIN LATERAL (SELECT body, kind, created, from_id FROM group_messages WHERE group_id=g.id ORDER BY id DESC LIMIT 1) lm ON true
+    LEFT JOIN users lu ON lu.id=lm.from_id
+    WHERE m.user_id=$1 ORDER BY COALESCE(lm.created, g.created) DESC`, [req.user.id]));
+}));
+
+app.post('/api/groups', auth, wrap(async (req, res) => {
+  const me = req.user.id, name = clean(req.body.name, 40), ids = idList(req.body.members).filter(n => n !== me).slice(0, 19);
+  if (!name) return res.status(400).json({ error: 'Give the group a name.' });
+  if (!ids.length) return res.status(400).json({ error: 'Pick at least one person.' });
+  const ok = await q(eligibleSQL + ' AND u.id = ANY($2::int[])', [me, ids]);
+  if (ok.length !== ids.length) return res.status(400).json({ error: 'You can only add people you follow or have matched with.' });
+  const [g] = await q('INSERT INTO group_chats(name, created_by) VALUES($1,$2) RETURNING id', [name, me]);
+  await q(`INSERT INTO group_members(group_id, user_id, role) SELECT $1::int, $2::int, 'admin' UNION ALL SELECT $1::int, x, 'member' FROM unnest($3::int[]) x`, [g.id, me, ids]);
+  await sysMsg(g.id, `${req.user.name} created the group`);
+  ids.forEach(u => notify(u, me, 'group_add', { post: g.id }));
+  res.json({ id: g.id });
+}));
+
+app.get('/api/groups/:id', auth, wrap(async (req, res) => {
+  const gid = +req.params.id || 0, mem = await isMember(gid, req.user.id);
+  if (!mem) return res.sendStatus(404);
+  const [g] = await q('SELECT id, name, created_by FROM group_chats WHERE id=$1', [gid]);
+  const members = await q(`SELECT u.id, u.name, m.role, (u.photo IS NOT NULL) AS has_photo, u.photo_v
+    FROM group_members m JOIN users u ON u.id=m.user_id WHERE m.group_id=$1 ORDER BY m.role, u.name`, [gid]);
+  res.json({ ...g, me_role: mem.role, members });
+}));
+
+app.put('/api/groups/:id', auth, wrap(async (req, res) => {
+  const gid = +req.params.id || 0, mem = await isMember(gid, req.user.id), name = clean(req.body.name, 40);
+  if (!mem || mem.role !== 'admin') return res.status(403).json({ error: 'Only group admins can rename the group.' });
+  if (!name) return res.status(400).json({ error: 'Give the group a name.' });
+  await q('UPDATE group_chats SET name=$1 WHERE id=$2', [name, gid]);
+  await sysMsg(gid, `${req.user.name} renamed the group to \u201c${name}\u201d`);
+  res.json({ ok: true });
+}));
+
+app.get('/api/groups/:id/messages', auth, wrap(async (req, res) => {
+  const gid = +req.params.id || 0, me = req.user.id;
+  if (!(await isMember(gid, me))) return res.status(403).json({ error: 'Not a member.' });
+  const messages = (await q(`SELECT m.id, m.from_id, m.body, m.kind, m.created, u.name FROM group_messages m LEFT JOIN users u ON u.id=m.from_id
+    WHERE m.group_id=$1 AND (m.from_id IS NULL OR m.from_id=$2 OR NOT EXISTS(SELECT 1 FROM blocks WHERE (by_id=$2 AND target=m.from_id) OR (by_id=m.from_id AND target=$2)))
+    ORDER BY m.id DESC LIMIT 200`, [gid, me])).reverse();
+  await q(`UPDATE group_members SET last_read_id=(SELECT COALESCE(MAX(id),0) FROM group_messages WHERE group_id=$1) WHERE group_id=$1 AND user_id=$2`, [gid, me]);
+  const rd = await q(`UPDATE notifications SET is_read=true WHERE user_id=$1 AND type='group' AND post_id=$2 AND NOT is_read RETURNING id`, [me, gid]);
+  if (rd.length) push(me);
+  const now = Date.now(), typers = [];
+  for (const [k, v] of gtyping) {
+    if (now - v.t > 60000) { gtyping.delete(k); continue; }
+    if (k.startsWith(gid + ':') && k !== gid + ':' + me && now - v.t < 4000) typers.push(v.name);
+  }
+  res.json({ messages, typing: typers });
+}));
+
+app.post('/api/groups/:id/typing', auth, wrap(async (req, res) => {
+  const gid = +req.params.id || 0;
+  if (await isMember(gid, req.user.id)) gtyping.set(gid + ':' + req.user.id, { t: Date.now(), name: req.user.name });
+  res.sendStatus(204);
+}));
+
+app.post('/api/groups/:id/messages', rateLimit({ windowMs: 60000, max: 40 }), auth, wrap(async (req, res) => {
+  const gid = +req.params.id || 0, me = req.user.id, body = clean(req.body.body, 1000);
+  if (!body) return res.status(400).json({ error: 'Write something first.' });
+  if (!(await isMember(gid, me))) return res.status(403).json({ error: 'Not a member.' });
+  await q('INSERT INTO group_messages(group_id, from_id, body) VALUES($1,$2,$3)', [gid, me, body]);
+  const others = await q(`SELECT user_id FROM group_members WHERE group_id=$1 AND user_id<>$2
+    AND NOT EXISTS(SELECT 1 FROM blocks WHERE (by_id=user_id AND target=$2) OR (by_id=$2 AND target=user_id))`, [gid, me]);
+  others.forEach(r => notify(r.user_id, me, 'group', { post: gid, body: body.slice(0, 80) }));
+  res.json({ ok: true });
+}));
+
+app.post('/api/groups/:id/members', auth, wrap(async (req, res) => {
+  const gid = +req.params.id || 0, me = req.user.id, mem = await isMember(gid, me), ids = idList(req.body.members);
+  if (!mem || mem.role !== 'admin') return res.status(403).json({ error: 'Only group admins can add people.' });
+  if (!ids.length) return res.status(400).json({ error: 'Pick at least one person.' });
+  const [{ n }] = await q('SELECT COUNT(*)::int AS n FROM group_members WHERE group_id=$1', [gid]);
+  if (n + ids.length > 20) return res.status(400).json({ error: 'Groups can have up to 20 people.' });
+  const ok = await q(eligibleSQL + ' AND u.id = ANY($2::int[]) AND u.id NOT IN (SELECT user_id FROM group_members WHERE group_id=$3)', [me, ids, gid]);
+  if (!ok.length) return res.status(400).json({ error: 'You can only add people you follow or have matched with.' });
+  await q(`INSERT INTO group_members(group_id, user_id) SELECT $1::int, x FROM unnest($2::int[]) x ON CONFLICT DO NOTHING`, [gid, ok.map(u => u.id)]);
+  await sysMsg(gid, `${req.user.name} added ${ok.map(u => u.name).join(', ')}`);
+  ok.forEach(u => notify(u.id, me, 'group_add', { post: gid }));
+  res.json({ ok: true });
+}));
+
+app.delete('/api/groups/:id/members/:uid', auth, wrap(async (req, res) => {
+  const gid = +req.params.id || 0, me = req.user.id, uid = +req.params.uid || 0, mem = await isMember(gid, me);
+  if (!mem || (uid !== me && mem.role !== 'admin')) return res.status(403).json({ error: 'Not allowed.' });
+  const target = await isMember(gid, uid);
+  if (!target) return res.json({ ok: true });
+  if (uid !== me && target.role === 'admin') return res.status(400).json({ error: 'You can\u2019t remove a group admin.' });
+  const [u] = await q('SELECT name FROM users WHERE id=$1', [uid]);
+  await q('DELETE FROM group_members WHERE group_id=$1 AND user_id=$2', [gid, uid]);
+  const left = await q('SELECT user_id, role FROM group_members WHERE group_id=$1 ORDER BY joined, user_id', [gid]);
+  if (!left.length) { await q('DELETE FROM group_chats WHERE id=$1', [gid]); return res.json({ ok: true, deleted: true }); }
+  if (!left.some(r => r.role === 'admin')) await q(`UPDATE group_members SET role='admin' WHERE group_id=$1 AND user_id=$2`, [gid, left[0].user_id]);
+  await sysMsg(gid, uid === me ? `${u.name} left` : `${req.user.name} removed ${u.name}`);
+  res.json({ ok: true });
+}));
+
 app.post('/api/follow/:id', auth, wrap(async (req, res) => {
   const id = +req.params.id, me = req.user.id;
   if (!id || id === me) return res.status(400).json({ error: 'You can\u2019t follow yourself.' });
@@ -445,8 +572,9 @@ async function push(user, nid) {
   const set = streams.get(user);
   if (!set || !set.size) return;
   const data = { unread: await unreadCount(user) };
-  if (nid) data.latest = (await q(`SELECT n.id, n.type, n.body, n.cnt, n.post_id, n.actor_id, u.name AS actor
-    FROM notifications n JOIN users u ON u.id=n.actor_id WHERE n.id=$1`, [nid]))[0];
+  if (nid) data.latest = (await q(`SELECT n.id, n.type, n.body, n.cnt, n.post_id, n.actor_id, u.name AS actor, g.name AS group_name
+    FROM notifications n JOIN users u ON u.id=n.actor_id
+    LEFT JOIN group_chats g ON n.type IN ('group','group_add') AND g.id=n.post_id WHERE n.id=$1`, [nid]))[0];
   const msg = `data: ${JSON.stringify(data)}\n\n`;
   set.forEach(r => r.write(msg));
 }
@@ -455,7 +583,9 @@ async function notify(user, actor, type, { post = null, body = '' } = {}) {
   if (!user || user === actor) return;
   try {
     let n;
-    if (type === 'message')
+    if (type === 'group')
+      [n] = await q(`UPDATE notifications SET body=$3, actor_id=$2, cnt=cnt+1, created=now() WHERE user_id=$1 AND type='group' AND post_id=$4 AND NOT is_read RETURNING id`, [user, actor, body, post]);
+    else if (type === 'message')
       [n] = await q(`UPDATE notifications SET body=$3, cnt=cnt+1, created=now() WHERE user_id=$1 AND actor_id=$2 AND type='message' AND NOT is_read RETURNING id`, [user, actor, body]);
     else if (type === 'like' || type === 'match' || type === 'follow' || type === 'reel_like')
       [n] = await q(`INSERT INTO notifications(user_id,actor_id,type,post_id,body) SELECT $1,$2,$3,$4,$5
@@ -486,8 +616,9 @@ app.get('/api/notifications/count', auth, wrap(async (req, res) => res.json({ un
 
 app.get('/api/notifications', auth, wrap(async (req, res) => {
   const items = await q(`SELECT n.id, n.type, n.body, n.cnt, n.post_id, n.actor_id, n.is_read, n.created, u.name AS actor,
-      (u.photo IS NOT NULL) AS has_photo, u.photo_v
+      (u.photo IS NOT NULL) AS has_photo, u.photo_v, g.name AS group_name
     FROM notifications n JOIN users u ON u.id=n.actor_id
+    LEFT JOIN group_chats g ON n.type IN ('group','group_add') AND g.id=n.post_id
     WHERE n.user_id=$1 AND NOT ${BLOCKED.replace(/\$2/g, 'n.actor_id')} ORDER BY n.created DESC LIMIT 40`, [req.user.id]);
   res.json({ items, unread: await unreadCount(req.user.id) });
 }));

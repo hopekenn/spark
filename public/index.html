@@ -66,6 +66,7 @@ button.go{background:var(--lime);color:var(--ink);box-shadow:0 0 24px #C6FF3D55}
 .opt:hover{border-color:var(--vio)}.opt.mine{border-color:var(--lime)}.opt:disabled{cursor:default;filter:none;opacity:1}
 .opt .bar{position:absolute;inset:0 auto 0 0;background:#7B2FFF66;z-index:0;transition:width .3s}.opt .ot,.opt .pc{position:relative;z-index:1}
 .cap.q{font-weight:800;font-size:1.15rem}
+.sysm{align-self:center;font-size:.8rem;color:var(--mut);text-align:center;padding:2px 8px}
 .hide{display:none}
 @media(max-width:760px){.hero{grid-template-columns:1fr;padding-top:10px}.stage{display:none}}
 </style></head><body><div class="wrap" id="root"></div>
@@ -102,7 +103,7 @@ function shell(active){
   $('#gs').onclick=()=>go('search');
   $('#bell').onclick=()=>go('notifs');updateBadge();
 }
-function go(k){stopVideos();clearInterval(poll);curChat=0;view=k;shell(k);({discover,feed,reels,matches,chats,profile,admin,search,notifs})[k]()}
+function go(k){stopVideos();clearInterval(poll);curChat=0;curGroup=0;view=k;shell(k);({discover,feed,reels,matches,chats,profile,admin,search,notifs})[k]()}
 
 async function discover(){
   const v=$('#v');
@@ -330,9 +331,9 @@ function search(){
   $('#sq').focus();
 }
 
-let unread=0,es=null,curChat=0,view='';
+let unread=0,es=null,curChat=0,curGroup=0,view='';
 const ntext=n=>({like:`${n.actor} liked your ${n.body||'post'}`,comment:`${n.actor} commented: “${n.body}”`,
-  message:n.cnt>1?`${n.actor} sent you ${n.cnt} messages`:`${n.actor}: ${n.body}`,match:`It’s a match with ${n.actor}!`,follow:`${n.actor} started following you`,reel_like:`${n.actor} liked your reel`,reel_comment:`${n.actor} commented on your reel: “${n.body}”`}[n.type]||`${n.actor} sent you something`);
+  message:n.cnt>1?`${n.actor} sent you ${n.cnt} messages`:`${n.actor}: ${n.body}`,match:`It’s a match with ${n.actor}!`,follow:`${n.actor} started following you`,reel_like:`${n.actor} liked your reel`,reel_comment:`${n.actor} commented on your reel: “${n.body}”`,group:n.cnt>1?`${n.cnt} new messages in ${n.group_name}`:`${n.actor} in ${n.group_name}: ${n.body}`,group_add:`${n.actor} added you to ${n.group_name}`}[n.type]||`${n.actor} sent you something`);
 function updateBadge(){const b=$('#nb');if(b){b.textContent=unread>9?'9+':unread;b.style.display=unread?'inline-block':'none'}
   document.title=(unread?`(${unread}) `:'')+'Spark: dating for students'}
 function toast(n){document.querySelectorAll('.toast').forEach(x=>x.remove());
@@ -344,12 +345,13 @@ async function startNotifs(){
   es=new EventSource('/api/notifications/stream');
   es.onmessage=ev=>{let d;try{d=JSON.parse(ev.data)}catch{return}
     unread=d.unread;updateBadge();
-    if(d.latest&&!(d.latest.type==='message'&&curChat===d.latest.actor_id))toast(d.latest);
+    if(d.latest&&!(d.latest.type==='message'&&curChat===d.latest.actor_id)&&!(d.latest.type==='group'&&curGroup===d.latest.post_id))toast(d.latest);
     if(view==='notifs')notifs()};
 }
 async function openNotif(n){
   if(!n.is_read)await api('notifications/'+n.id+'/read','POST').catch(()=>{});
-  if(n.type.startsWith('reel_'))openReel(n.post_id,()=>go('notifs'));
+  if(n.type==='group'||n.type==='group_add')openGroup(n.post_id,()=>go('notifs'));
+  else if(n.type.startsWith('reel_'))openReel(n.post_id,()=>go('notifs'));
   else if(n.type==='follow')openProfile(n.actor_id,()=>go('notifs'));
   else if(n.type==='message'||n.type==='match')chat({id:n.actor_id,name:n.actor},'notifs');else go('feed');
 }
@@ -506,16 +508,87 @@ function wirePoll(el){
       const n=w.firstElementChild;el.replaceWith(n);wirePoll(n)}catch(e){alert(e.message)}});
 }
 
+const pickList=list=>list.map(u=>`<label class="card row" style="cursor:pointer;gap:10px;margin:8px 0"><input type="checkbox" value="${u.id}" style="width:auto;margin:0">
+  <span class="dot sm">${pic(u)}</span><span><b>${esc(u.name)}</b> <small class="muted">${esc(u.course)}</small></span></label>`).join('');
+
+async function newGroup(back){
+  clearInterval(poll);view='group-new';
+  const v=$('#v'),list=await api('groups/candidates');
+  v.innerHTML=`<div class="row sp"><button class="ghost" id="bk" type="button">Back</button><b>New group</b><span></span></div>
+   <div class="card"><label>Group name</label><input id="gn" maxlength="40" placeholder="Study group, hostel mates…"><p class="muted" style="margin:0">Pick people you follow or have matched with (up to 19).</p></div>
+   ${list.length?`<div id="pl">${pickList(list)}</div>`:'<div class="card"><p class="muted">Follow people or get a match first, then you can add them to a group.</p></div>'}
+   <p class="err" id="ge"></p><button class="go" id="gc" type="button" ${list.length?'':'disabled'}>Create group</button>`;
+  $('#bk').onclick=back;
+  $('#gc').onclick=async()=>{const ids=[...v.querySelectorAll('#pl input:checked')].map(x=>+x.value);
+    try{const r=await api('groups','POST',{name:$('#gn').value,members:ids});openGroup(r.id,back)}catch(e){$('#ge').textContent=e.message}};
+}
+
+async function groupInfo(id,back,left){
+  clearInterval(poll);view='group-info';curGroup=0;
+  const v=$('#v');let g;try{g=await api('groups/'+id)}catch{return left()}
+  const admin=g.me_role==='admin';
+  v.innerHTML=`<div class="row sp"><button class="ghost" id="bk" type="button">Back</button><b>Group info</b><span></span></div>
+   <div class="card">${admin?`<label>Group name</label><div class="row"><input id="gn" value="${esc(g.name)}" maxlength="40" style="margin:0"><button class="sm2" id="gr" type="button">Save</button></div>`:`<h2 style="font-size:1.3rem">${esc(g.name)}</h2>`}<p class="err" id="ge"></p></div>
+   <h2 style="font-size:1.05rem;margin:6px 0">${g.members.length} people</h2>
+   ${g.members.map(m=>`<div class="card row sp"><button class="lnk row" data-prof="${m.id}" type="button"><span class="dot sm">${pic(m)}</span><span><b>${esc(m.name)}${m.id===me.id?' (you)':''}</b>${m.role==='admin'?' <small class="muted">admin</small>':''}</span></button>
+     ${admin&&m.id!==me.id?`<button class="ghost sm2" data-rm="${m.id}" type="button">Remove</button>`:''}</div>`).join('')}
+   ${admin?'<button class="ghost" id="ga" type="button" style="margin:8px 0">+ Add people</button><div id="gc"></div>':''}
+   <button class="ghost" id="gl" type="button" style="margin-top:12px">Leave group</button>`;
+  const again=()=>groupInfo(id,back,left);
+  $('#bk').onclick=back;
+  v.querySelectorAll('[data-prof]').forEach(b=>b.onclick=()=>openProfile(+b.dataset.prof,again));
+  if($('#gr'))$('#gr').onclick=async()=>{try{await api('groups/'+id,'PUT',{name:$('#gn').value});again()}catch(e){$('#ge').textContent=e.message}};
+  v.querySelectorAll('[data-rm]').forEach(b=>b.onclick=async()=>{if(!confirm('Remove this person from the group?'))return;
+    try{await api('groups/'+id+'/members/'+b.dataset.rm,'DELETE');again()}catch(e){$('#ge').textContent=e.message}});
+  if($('#ga'))$('#ga').onclick=async()=>{const list=await api('groups/candidates?group='+id);
+    $('#gc').innerHTML=list.length?`${pickList(list)}<button class="go" id="gadd" type="button">Add selected</button>`:'<p class="muted">No one else to add. You can add people you follow or have matched with.</p>';
+    if($('#gadd'))$('#gadd').onclick=async()=>{const ids=[...$('#gc').querySelectorAll('input:checked')].map(x=>+x.value);if(!ids.length)return;
+      try{await api('groups/'+id+'/members','POST',{members:ids});again()}catch(e){$('#ge').textContent=e.message}}};
+  $('#gl').onclick=async()=>{if(!confirm('Leave this group?'))return;try{await api('groups/'+id+'/members/'+me.id,'DELETE');left()}catch(e){$('#ge').textContent=e.message}};
+}
+
+async function openGroup(id,back){
+  stopVideos();clearInterval(poll);view='group';curGroup=id;curChat=0;
+  const v=$('#v');let g;
+  try{g=await api('groups/'+id)}catch{v.innerHTML='<button class="ghost" id="bk" type="button">Back</button><div class="card"><h2>Group not found</h2><p class="muted">It may have been deleted, or you were removed.</p></div>';$('#bk').onclick=back;return}
+  v.innerHTML=`<div class="row sp"><button class="ghost" id="bk" type="button">Back</button><div style="text-align:center"><b>${esc(g.name)}</b><br><small class="muted" id="gs">&nbsp;</small></div><button class="ghost sm2" id="gi" type="button">Info</button></div>
+   <div class="card"><div class="msgs" id="ms"></div><div class="row"><input id="t" maxlength="1000" placeholder="Message the group"><button id="s">Send</button></div><p class="err" id="ce"></p></div>`;
+  let data={messages:[],typing:[]},lastT=0;
+  const draw=()=>{const box=$('#ms');if(!box)return;const end=box.scrollTop+box.clientHeight>=box.scrollHeight-40;
+    $('#gs').textContent=data.typing.length?(data.typing.length>2?'Several people are typing…':data.typing.join(' and ')+(data.typing.length>1?' are':' is')+' typing…'):g.members.length+' people';
+    let prev=null;
+    box.innerHTML=data.messages.map(m=>{
+      if(m.kind==='system'){prev=null;return `<div class="sysm">${esc(m.body)}</div>`}
+      const mine=m.from_id==me.id,showName=!mine&&prev!==m.from_id;prev=m.from_id;
+      return `<div class="mw ${mine?'me':''}">${showName?`<small class="muted">${esc(m.name)}</small>`:''}<div class="b ${mine?'me':''}">${esc(m.body)}</div></div>`}).join('');
+    if(end)box.scrollTop=box.scrollHeight};
+  const load=async()=>{try{data=await api('groups/'+id+'/messages');draw()}catch(e){if(/Not a member/.test(e.message)){clearInterval(poll);back()}}};
+  await load();$('#ms').scrollTop=1e9;poll=setInterval(load,2000);
+  const send=async()=>{const t=$('#t').value.trim();if(!t)return;$('#t').value='';
+    try{await api('groups/'+id+'/messages','POST',{body:t});load()}catch(e){$('#ce').textContent=e.message}};
+  $('#s').onclick=send;$('#t').onkeydown=e=>{if(e.key==='Enter')send()};
+  $('#t').oninput=()=>{if(Date.now()-lastT>2000){lastT=Date.now();api('groups/'+id+'/typing','POST').catch(()=>{})}};
+  $('#bk').onclick=back;
+  $('#gi').onclick=()=>groupInfo(id,()=>openGroup(id,back),back);
+}
+
 function when(t){const d=new Date(t),n=new Date();
   return d.toDateString()===n.toDateString()?d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}):d.toLocaleDateString([],{month:'short',day:'numeric'})}
 
 async function chats(){
-  const list=await api('chats'),v=$('#v');
-  v.innerHTML=list.length?list.map(u=>`<div class="card item" data-id="${u.id}"><div class="dot${u.online&&me.show_status?' on':''}">${pic(u)}</div>
+  const [list,groups]=await Promise.all([api('chats'),api('groups').catch(()=>[])]),v=$('#v');
+  const gpv=g=>g.last_kind==='system'?esc(g.last):g.last?esc((g.last_name?g.last_name+': ':'')+g.last):'No messages yet';
+  v.innerHTML=`<div class="row sp" style="margin-bottom:8px"><b>Chats</b><button class="go sm2" id="ng" type="button">+ New group</button></div>`+
+   (groups.length?`<h2 style="font-size:1.05rem;margin:6px 0">Groups</h2>`+groups.map(g=>`<div class="card item" data-g="${g.id}"><div class="dot">👥</div>
+     <div style="min-width:0"><b>${esc(g.name)}</b> <small class="muted">${g.members} people</small><br><span class="muted prev">${gpv(g)}</span></div>
+     ${g.unread?`<span class="badge" style="display:inline-block;margin-left:auto">${g.unread>9?'9+':g.unread}</span>`:`<span class="when">${g.last_at?when(g.last_at):''}</span>`}</div>`).join(''):'')+
+   (list.length?(groups.length?'<h2 style="font-size:1.05rem;margin:10px 0 6px">Direct messages</h2>':'')+list.map(u=>`<div class="card item" data-id="${u.id}"><div class="dot${u.online&&me.show_status?' on':''}">${pic(u)}</div>
    <div style="min-width:0"><b>${esc(u.name)}</b><br><span class="muted prev">${u.last||u.img?(u.mine?'You: ':'')+(u.last?esc(u.last):'Photo'):'New match. Say hi!'}</span></div>
    <span class="when">${u.created?when(u.created):''}</span></div>`).join('')
-   :'<div class="card"><h2>No chats yet</h2><p class="muted">Match with someone and your conversations will show up here.</p></div>';
-  v.querySelectorAll('.item').forEach(el=>el.onclick=()=>chat(list.find(u=>u.id==el.dataset.id),'chats'));
+   :groups.length?'':'<div class="card"><h2>No chats yet</h2><p class="muted">Match with someone, or start a group with people you follow.</p></div>');
+  v.querySelectorAll('.item[data-id]').forEach(el=>el.onclick=()=>chat(list.find(u=>u.id==el.dataset.id),'chats'));
+  v.querySelectorAll('.item[data-g]').forEach(el=>el.onclick=()=>openGroup(+el.dataset.g,()=>go('chats')));
+  $('#ng').onclick=()=>newGroup(()=>go('chats'));
 }
 
 async function chat(u,from='matches'){
