@@ -122,7 +122,7 @@ async function discover(){
 
 async function matches(){
   const list=await api('matches'),v=$('#v');
-  v.innerHTML=list.length?list.map(u=>`<div class="card item" data-id="${u.id}"><div class="dot">${pic(u)}</div>
+  v.innerHTML=list.length?list.map(u=>`<div class="card item" data-id="${u.id}"><div class="dot${u.online&&me.show_status?' on':''}">${pic(u)}</div>
    <div><b>${esc(u.name)}, ${u.age}</b><br><span class="muted">${esc(u.course)}</span></div></div>`).join('')
    :'<div class="card"><h2>No matches yet</h2><p class="muted">Like someone in Discover. When they like you back, they show up here.</p></div>';
   v.querySelectorAll('.item').forEach(el=>el.onclick=()=>chat(list.find(u=>u.id==el.dataset.id)));
@@ -369,7 +369,7 @@ async function openProfile(id,back){
   let u;try{u=await api('users/'+id)}catch(e){v.innerHTML=`<button class="ghost" id="bk" type="button">Back</button><p class="err">${esc(e.message)}</p>`;$('#bk').onclick=back;return}
   const posts=await api('users/'+id+'/posts').catch(()=>[]),mine=u.id===me.id;
   v.innerHTML=`<div class="row sp"><button class="ghost" id="bk" type="button">Back</button><span></span></div>
-   <div class="card"><div class="big">${pic(u,u.name)}</div><div class="name">${esc(u.name)}, ${u.age}</div><p class="muted">${esc(u.course)||'Student'}</p>${u.bio?`<p>${esc(u.bio)}</p>`:''}
+   <div class="card"><div class="big">${pic(u,u.name)}</div><div class="name">${esc(u.name)}, ${u.age}</div><p class="muted">${esc(u.course)||'Student'}</p>${u.online?'<p style="color:var(--lime);font-weight:700">● Online now</p>':u.last_seen&&u.matched?`<p class="muted">Last seen ${ago(u.last_seen)==='now'?'just now':ago(u.last_seen)+' ago'}</p>`:''}${u.bio?`<p>${esc(u.bio)}</p>`:''}
    <div class="row" style="margin:8px 0"><button class="ghost sm2" id="fr" type="button"><b>${u.followers}</b> followers</button><button class="ghost sm2" id="fg" type="button"><b>${u.following}</b> following</button><span class="muted">${u.posts} posts</span></div>
    <div class="row" style="flex-wrap:wrap">${mine?'':`<button class="${u.i_follow?'ghost':''}" id="fb" type="button">${u.i_follow?'Following':u.follows_me?'Follow back':'Follow'}</button>${u.matched?'<button class="go" id="msg" type="button">Message</button>':''}`}</div></div>
    ${posts.map(postCard).join('')||'<div class="card"><p class="muted">No posts yet.</p></div>'}`;
@@ -511,7 +511,7 @@ function when(t){const d=new Date(t),n=new Date();
 
 async function chats(){
   const list=await api('chats'),v=$('#v');
-  v.innerHTML=list.length?list.map(u=>`<div class="card item" data-id="${u.id}"><div class="dot${u.online?' on':''}">${pic(u)}</div>
+  v.innerHTML=list.length?list.map(u=>`<div class="card item" data-id="${u.id}"><div class="dot${u.online&&me.show_status?' on':''}">${pic(u)}</div>
    <div style="min-width:0"><b>${esc(u.name)}</b><br><span class="muted prev">${u.last||u.img?(u.mine?'You: ':'')+(u.last?esc(u.last):'Photo'):'New match. Say hi!'}</span></div>
    <span class="when">${u.created?when(u.created):''}</span></div>`).join('')
    :'<div class="card"><h2>No chats yet</h2><p class="muted">Match with someone and your conversations will show up here.</p></div>';
@@ -558,6 +558,8 @@ function profile(){
   <label>I want to meet</label><select id="l">${o('any','Anyone',me.looking_for)}${o('man','Men',me.looking_for)}${o('woman','Women',me.looking_for)}${o('nonbinary','Non-binary people',me.looking_for)}</select>
   <label>Course</label><input id="c" value="${esc(me.course)}" maxlength="80">
   <label>Bio</label><textarea id="b" rows="3" maxlength="300">${esc(me.bio)}</textarea>
+  <label class="row" style="gap:8px;color:var(--txt)"><input type="checkbox" id="ss" style="width:auto;margin:0" ${me.show_status?'checked':''}> Show when I’m online and my last seen</label>
+  <small class="muted">Only people you’ve matched with can see it. If you hide yours, you won’t see theirs either.</small>
   <p class="err ok" id="m"></p><div class="row sp"><button class="go" id="sv">Save</button>${me.is_admin?'<button class="ghost" id="adm">Admin</button>':''}<button class="ghost" id="lo">Log out</button></div></div>`;
   const renderPhoto=()=>{
     $('#pp').innerHTML=`<div class="dot">${pic(me,'Your photo')}</div><div><input id="up" type="file" accept="image/*" hidden>
@@ -577,7 +579,7 @@ function profile(){
   api('users/'+me.id).then(d=>{const f=$('#fc');if(!f)return;
     f.innerHTML=`<button class="ghost sm2" id="f1" type="button"><b>${d.followers}</b> followers</button><button class="ghost sm2" id="f2" type="button"><b>${d.following}</b> following</button><button class="sm2" id="f3" type="button">Find people</button>`;
     $('#f1').onclick=()=>userList(me.id,'followers',()=>go('profile'));$('#f2').onclick=()=>userList(me.id,'following',()=>go('profile'));$('#f3').onclick=()=>people(()=>go('profile'))}).catch(()=>{});
-  $('#sv').onclick=async()=>{try{await api('me','PUT',{name:$('#n').value,gender:$('#g').value,looking_for:$('#l').value,course:$('#c').value,bio:$('#b').value});
+  $('#sv').onclick=async()=>{try{await api('me','PUT',{name:$('#n').value,gender:$('#g').value,looking_for:$('#l').value,course:$('#c').value,bio:$('#b').value,show_status:$('#ss').checked});
     me=await api('me');queue=[];$('#m').textContent='Saved'}catch(e){$('#m').className='err';$('#m').textContent=e.message}};
   if($('#adm'))$('#adm').onclick=()=>go('admin');
   $('#lo').onclick=async()=>{if(es){es.close();es=null}unread=0;await api('logout','POST');me=null;queue=[];landing('login')};

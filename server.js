@@ -68,7 +68,8 @@ ALTER TABLE posts ADD COLUMN IF NOT EXISTS poll_ends TIMESTAMPTZ;
 CREATE TABLE IF NOT EXISTS poll_options(id SERIAL PRIMARY KEY, post_id INT NOT NULL REFERENCES posts(id) ON DELETE CASCADE, text TEXT NOT NULL, pos INT NOT NULL);
 CREATE TABLE IF NOT EXISTS poll_votes(post_id INT NOT NULL REFERENCES posts(id) ON DELETE CASCADE, user_id INT NOT NULL,
   option_id INT NOT NULL REFERENCES poll_options(id) ON DELETE CASCADE, PRIMARY KEY(post_id, user_id));
-CREATE INDEX IF NOT EXISTS poll_votes_option ON poll_votes(option_id);`;
+CREATE INDEX IF NOT EXISTS poll_votes_option ON poll_votes(option_id);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS show_status BOOLEAN NOT NULL DEFAULT true;`;
 
 const PUB = `id, name, gender, course, bio, date_part('year', age(dob))::int AS age, (photo IS NOT NULL) AS has_photo, photo_v`;
 const wrap = fn => (req, res) => fn(req, res).catch(e => { console.error(e); res.status(500).json({ error: 'Something went wrong.' }); });
@@ -122,16 +123,16 @@ app.post('/api/login', limiter, wrap(async (req, res) => {
 app.post('/api/logout', (req, res) => { res.clearCookie('t'); res.json({ ok: true }); });
 
 app.get('/api/me', auth, (req, res) => {
-  const { id, name, gender, course, bio, age, looking_for, has_photo, photo_v, is_admin } = req.user;
-  res.json({ id, name, gender, course, bio, age, looking_for, has_photo, photo_v, is_admin });
+  const { id, name, gender, course, bio, age, looking_for, has_photo, photo_v, is_admin, show_status } = req.user;
+  res.json({ id, name, gender, course, bio, age, looking_for, has_photo, photo_v, is_admin, show_status });
 });
 
 app.put('/api/me', auth, wrap(async (req, res) => {
   const b = req.body;
   if (!['man', 'woman', 'nonbinary', ''].includes(b.gender) || !['man', 'woman', 'nonbinary', 'any'].includes(b.looking_for))
     return res.status(400).json({ error: 'Invalid choice.' });
-  await q('UPDATE users SET name=$1, gender=$2, looking_for=$3, course=$4, bio=$5 WHERE id=$6',
-    [clean(b.name, 40) || req.user.name, b.gender, b.looking_for, clean(b.course, 80), clean(b.bio, 300), req.user.id]);
+  await q('UPDATE users SET name=$1, gender=$2, looking_for=$3, course=$4, bio=$5, show_status=COALESCE($7, show_status) WHERE id=$6',
+    [clean(b.name, 40) || req.user.name, b.gender, b.looking_for, clean(b.course, 80), clean(b.bio, 300), req.user.id, typeof b.show_status === 'boolean' ? b.show_status : null]);
   res.json({ ok: true });
 }));
 
@@ -154,7 +155,8 @@ app.post('/api/swipe', auth, wrap(async (req, res) => {
 }));
 
 app.get('/api/matches', auth, wrap(async (req, res) => {
-  res.json(await q(`SELECT u.id, u.name, u.course, date_part('year', age(u.dob))::int AS age, (u.photo IS NOT NULL) AS has_photo, u.photo_v
+  res.json(await q(`SELECT u.id, u.name, u.course, date_part('year', age(u.dob))::int AS age, (u.photo IS NOT NULL) AS has_photo, u.photo_v,
+      (u.show_status AND u.last_seen > now() - interval '2 minutes') AS online
     FROM swipes a JOIN swipes b ON a.from_id=b.to_id AND a.to_id=b.from_id JOIN users u ON u.id=a.to_id AND u.status='active'
     WHERE a.from_id=$1 AND a.liked AND b.liked
     AND NOT ${BLOCKED.replace(/\$2/g, 'u.id')} ORDER BY u.name`, [req.user.id]));
@@ -162,7 +164,7 @@ app.get('/api/matches', auth, wrap(async (req, res) => {
 
 app.get('/api/chats', auth, wrap(async (req, res) => {
   res.json(await q(`SELECT u.id, u.name, (u.photo IS NOT NULL) AS has_photo, u.photo_v, m.body AS last, m.img,
-    (u.last_seen > now() - interval '2 minutes') AS online, m.created, (m.from_id=$1) AS mine
+    (u.show_status AND u.last_seen > now() - interval '2 minutes') AS online, m.created, (m.from_id=$1) AS mine
     FROM swipes a JOIN swipes b ON a.from_id=b.to_id AND a.to_id=b.from_id JOIN users u ON u.id=a.to_id AND u.status='active'
     LEFT JOIN LATERAL (SELECT body, (image IS NOT NULL) AS img, created, from_id FROM messages
       WHERE (from_id=$1 AND to_id=u.id) OR (from_id=u.id AND to_id=$1) ORDER BY id DESC LIMIT 1) m ON true
@@ -181,8 +183,9 @@ app.get('/api/messages/:id', auth, wrap(async (req, res) => {
   const messages = (await q(`SELECT m.id, m.from_id, m.body, m.read_at, (m.image IS NOT NULL) AS has_image,
       COALESCE((SELECT json_agg(json_build_object('e', r.emoji, 'u', r.user_id)) FROM message_reactions r WHERE r.message_id=m.id), '[]') AS reactions
     FROM messages m WHERE (m.from_id=$1 AND m.to_id=$2) OR (m.from_id=$2 AND m.to_id=$1) ORDER BY m.id DESC LIMIT 200`, [me, o])).reverse();
-  const [u] = await q(`SELECT last_seen, (last_seen > now() - interval '2 minutes') AS online FROM users WHERE id=$1`, [o]);
-  res.json({ messages, online: !!u.online, last_seen: u.last_seen, typing: Date.now() - (typing.get(o + ':' + me) || 0) < 4000 });
+  const [u] = await q(`SELECT last_seen, show_status, (last_seen > now() - interval '2 minutes') AS online FROM users WHERE id=$1`, [o]);
+  const vis = u.show_status && req.user.show_status;
+  res.json({ messages, online: vis && !!u.online, last_seen: vis ? u.last_seen : null, typing: Date.now() - (typing.get(o + ':' + me) || 0) < 4000 });
 }));
 
 app.post('/api/messages/:id', rateLimit({ windowMs: 60000, max: 40 }), auth, wrap(async (req, res) => {
@@ -414,9 +417,11 @@ app.get('/api/users/:id', auth, wrap(async (req, res) => {
       (SELECT COUNT(*)::int FROM posts p WHERE p.user_id=u.id AND NOT p.is_story) AS posts,
       EXISTS(SELECT 1 FROM follows WHERE follower_id=$1 AND followee_id=u.id) AS i_follow,
       EXISTS(SELECT 1 FROM follows WHERE follower_id=u.id AND followee_id=$1) AS follows_me,
-      ${MATCH.replace(/\$2/g, 'u.id')} AS matched
+      ${MATCH.replace(/\$2/g, 'u.id')} AS matched,
+      (u.show_status AND u.last_seen > now() - interval '2 minutes') AS online, CASE WHEN u.show_status THEN u.last_seen END AS last_seen
     FROM users u WHERE id=$2 AND status='active' AND NOT ${BLOCKED.replace(/\$2/g, 'u.id')}`, [req.user.id, +req.params.id]);
   if (!u) return res.sendStatus(404);
+  if (!u.matched || !req.user.show_status) { u.online = false; u.last_seen = null; }
   res.json(u);
 }));
 
