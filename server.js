@@ -14,6 +14,9 @@ const DOMAINS = (process.env.ALLOWED_DOMAINS || '').split(',').map(s => s.trim()
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 const q = async (text, params) => (await pool.query(text, params)).rows;
 const clean = (s, n) => String(s ?? '').trim().slice(0, n);
+const THEMES = ['violet', 'pink', 'lime', 'sky', 'orange', 'mint', 'red', 'gold'];
+const YEARS = ['Year 1', 'Year 2', 'Year 3', 'Year 4', 'Year 5+', 'Postgrad'];
+const cleanTags = a => [...new Set((Array.isArray(a) ? a : []).map(t => clean(t, 24).toLowerCase()).filter(Boolean))].slice(0, 6);
 const isLocked = u => u.status === 'banned' || (u.status === 'suspended' && (!u.suspended_until || new Date(u.suspended_until) > new Date()));
 const blockMsg = u => u.status === 'banned' ? 'This account has been banned.'
   : `This account is suspended until ${u.suspended_until ? new Date(u.suspended_until).toDateString() : 'further notice'}.`;
@@ -76,9 +79,14 @@ CREATE TABLE IF NOT EXISTS group_members(group_id INT NOT NULL REFERENCES group_
 CREATE INDEX IF NOT EXISTS group_members_user ON group_members(user_id);
 CREATE TABLE IF NOT EXISTS group_messages(id SERIAL PRIMARY KEY, group_id INT NOT NULL REFERENCES group_chats(id) ON DELETE CASCADE, from_id INT,
   body TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'text', created TIMESTAMPTZ DEFAULT now());
-CREATE INDEX IF NOT EXISTS group_messages_group ON group_messages(group_id, id);`;
+CREATE INDEX IF NOT EXISTS group_messages_group ON group_messages(group_id, id);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS pronouns TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS status_line TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS interests TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS year TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS theme TEXT NOT NULL DEFAULT 'violet';`;
 
-const PUB = `id, name, gender, course, bio, date_part('year', age(dob))::int AS age, (photo IS NOT NULL) AS has_photo, photo_v`;
+const PUB = `id, name, gender, course, bio, date_part('year', age(dob))::int AS age, (photo IS NOT NULL) AS has_photo, photo_v, pronouns, status_line, interests, year, theme`;
 const wrap = fn => (req, res) => fn(req, res).catch(e => { console.error(e); res.status(500).json({ error: 'Something went wrong.' }); });
 const app = express();
 const json = express.json({ limit: '20kb' }), bigJson = express.json({ limit: '1200kb' });
@@ -130,16 +138,17 @@ app.post('/api/login', limiter, wrap(async (req, res) => {
 app.post('/api/logout', (req, res) => { res.clearCookie('t'); res.json({ ok: true }); });
 
 app.get('/api/me', auth, (req, res) => {
-  const { id, name, gender, course, bio, age, looking_for, has_photo, photo_v, is_admin, show_status } = req.user;
-  res.json({ id, name, gender, course, bio, age, looking_for, has_photo, photo_v, is_admin, show_status });
+  const { id, name, gender, course, bio, age, looking_for, has_photo, photo_v, is_admin, show_status, pronouns, status_line, interests, year, theme } = req.user;
+  res.json({ id, name, gender, course, bio, age, looking_for, has_photo, photo_v, is_admin, show_status, pronouns, status_line, interests, year, theme });
 });
 
 app.put('/api/me', auth, wrap(async (req, res) => {
   const b = req.body;
   if (!['man', 'woman', 'nonbinary', ''].includes(b.gender) || !['man', 'woman', 'nonbinary', 'any'].includes(b.looking_for))
     return res.status(400).json({ error: 'Invalid choice.' });
-  await q('UPDATE users SET name=$1, gender=$2, looking_for=$3, course=$4, bio=$5, show_status=COALESCE($7, show_status) WHERE id=$6',
-    [clean(b.name, 40) || req.user.name, b.gender, b.looking_for, clean(b.course, 80), clean(b.bio, 300), req.user.id, typeof b.show_status === 'boolean' ? b.show_status : null]);
+  await q('UPDATE users SET name=$1, gender=$2, looking_for=$3, course=$4, bio=$5, show_status=COALESCE($7, show_status), pronouns=$8, status_line=$9, interests=$10::text[], year=$11, theme=COALESCE($12, theme) WHERE id=$6',
+    [clean(b.name, 40) || req.user.name, b.gender, b.looking_for, clean(b.course, 80), clean(b.bio, 300), req.user.id, typeof b.show_status === 'boolean' ? b.show_status : null,
+      clean(b.pronouns, 20), clean(b.status_line, 60), cleanTags(b.interests), YEARS.includes(b.year) ? b.year : '', THEMES.includes(b.theme) ? b.theme : null]);
   res.json({ ok: true });
 }));
 
@@ -385,8 +394,9 @@ app.delete('/api/comments/:id', auth, wrap(async (req, res) => {
 
 app.get('/api/suggestions', auth, wrap(async (req, res) => {
   const rows = await q(`SELECT u.id, u.name, u.course, date_part('year', age(u.dob))::int AS age, (u.photo IS NOT NULL) AS has_photo, u.photo_v,
-      fm.follows_me, mu.mutual, (u.course<>'' AND lower(u.course)=lower($2)) AS same_course,
+      fm.follows_me, mu.mutual, (SELECT COUNT(*)::int FROM unnest(u.interests) t WHERE t = ANY($3::text[])) AS shared, (u.course<>'' AND lower(u.course)=lower($2)) AS same_course,
       (fm.follows_me::int*3 + mu.mutual*2 + (u.course<>'' AND lower(u.course)=lower($2))::int*2
+        + 2*(SELECT COUNT(*)::int FROM unnest(u.interests) t WHERE t = ANY($3::text[]))
         + COALESCE((u.last_seen > now() - interval '7 days')::int, 0)) AS score
     FROM users u
     CROSS JOIN LATERAL (SELECT EXISTS(SELECT 1 FROM follows WHERE follower_id=u.id AND followee_id=$1) AS follows_me) fm
@@ -395,11 +405,11 @@ app.get('/api/suggestions', auth, wrap(async (req, res) => {
     WHERE u.status='active' AND u.id<>$1 AND u.gender<>''
       AND NOT EXISTS(SELECT 1 FROM follows x WHERE x.follower_id=$1 AND x.followee_id=u.id)
       AND NOT ${BLOCKED.replace(/\$2/g, 'u.id')}
-    ORDER BY score DESC, random() LIMIT 20`, [req.user.id, req.user.course || '']);
+    ORDER BY score DESC, random() LIMIT 20`, [req.user.id, req.user.course || '', req.user.interests || []]);
   res.json(rows.map(r => ({ id: r.id, name: r.name, course: r.course, age: r.age, has_photo: r.has_photo, photo_v: r.photo_v,
     reason: r.follows_me ? 'Follows you'
       : r.mutual ? `Followed by ${r.mutual} ${r.mutual === 1 ? 'person' : 'people'} you follow`
-      : r.same_course ? 'Same course as you' : 'Suggested for you' })));
+      : r.shared ? `${r.shared} shared interest${r.shared === 1 ? '' : 's'}` : r.same_course ? 'Same course as you' : 'Suggested for you' })));
 }));
 
 const gtyping = new Map();
@@ -763,7 +773,7 @@ app.get('/api/search', rateLimit({ windowMs: 60000, max: 60 }), auth, wrap(async
       EXISTS(SELECT 1 FROM follows f WHERE f.follower_id=$1 AND f.followee_id=u.id) AS i_follow,
       EXISTS(SELECT 1 FROM follows f WHERE f.follower_id=u.id AND f.followee_id=$1) AS follows_me,
       ${MATCH.replace(/\$2/g, 'u.id')} AS matched
-    FROM users u WHERE status='active' AND id<>$1 AND gender<>'' AND (name ILIKE $2 ESCAPE '\\' OR course ILIKE $2 ESCAPE '\\')
+    FROM users u WHERE status='active' AND id<>$1 AND gender<>'' AND (name ILIKE $2 ESCAPE '\\' OR course ILIKE $2 ESCAPE '\\' OR EXISTS(SELECT 1 FROM unnest(interests) t WHERE t ILIKE $2 ESCAPE '\\'))
     AND NOT ${BLOCKED.replace(/\$2/g, 'u.id')} ORDER BY name LIMIT 20`, [me, like]);
   const posts = type === 'students' ? [] : await q(POSTQ + ` AND p.caption ILIKE $3 ESCAPE '\\' ORDER BY p.id DESC LIMIT 20`, [me, false, like]);
   res.json({ students, posts });
