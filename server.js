@@ -1,3 +1,4 @@
+const { createClient } = require('@supabase/supabase-js');
 require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
@@ -643,20 +644,57 @@ app.post('/api/notifications/:id/read', auth, wrap(async (req, res) => {
   await push(req.user.id); res.json({ ok: true });
 }));
 
-const REELS_ON = !!(process.env.S3_BUCKET && process.env.S3_ACCESS_KEY_ID && process.env.S3_SECRET_ACCESS_KEY);
-const BUCKET = process.env.S3_BUCKET;
-const MAX_REEL_BYTES = 50 * 1024 * 1024, MAX_REEL_SECONDS = 60;
-const VIDEO_TYPES = { 'video/mp4': 'mp4', 'video/quicktime': 'mov', 'video/webm': 'webm' };
-let s3, S3 = {};
-if (REELS_ON) {
-  S3 = { ...require('@aws-sdk/client-s3'), ...require('@aws-sdk/s3-request-presigner') };
-  s3 = new S3.S3Client({ region: process.env.S3_REGION || 'auto', endpoint: process.env.S3_ENDPOINT || undefined,
-    forcePathStyle: !!process.env.S3_ENDPOINT,
-    credentials: { accessKeyId: process.env.S3_ACCESS_KEY_ID, secretAccessKey: process.env.S3_SECRET_ACCESS_KEY } });
-}
-const putUrl = (key, type) => S3.getSignedUrl(s3, new S3.PutObjectCommand({ Bucket: BUCKET, Key: key, ContentType: type }), { expiresIn: 600 });
-const getUrl = key => S3.getSignedUrl(s3, new S3.GetObjectCommand({ Bucket: BUCKET, Key: key }), { expiresIn: 7200 });
-const delObj = key => { if (s3) s3.send(new S3.DeleteObjectCommand({ Bucket: BUCKET, Key: key })).catch(e => console.error('s3 delete', e.message)); };
+
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SUPABASE_SECRET_KEY = process.env.SUPABASE_SECRET_KEY;
+const SUPABASE_BUCKET = process.env.SUPABASE_BUCKET || 'reels';
+
+const supabase = SUPABASE_URL && SUPABASE_SECRET_KEY
+  ? createClient(SUPABASE_URL, SUPABASE_SECRET_KEY)
+  : null;
+
+const REELS_ON = true;
+
+const MAX_REEL_BYTES = 50 * 1024 * 1024;
+const MAX_REEL_SECONDS = 60;
+
+const VIDEO_TYPES = {
+  'video/mp4': 'mp4',
+  'video/quicktime': 'mov',
+  'video/webm': 'webm'
+};
+
+const REEL_DIR = path.join(__dirname, 'uploads', 'reels');
+
+const localPath = key =>
+  path.join(REEL_DIR, path.basename(String(key).slice(6)));
+
+const withUrls = async rows => Promise.all(
+  rows.map(async r => ({
+    ...r,
+    url: String(r.s3_key).startsWith('local:')
+      ? `/api/reels/${r.id}/video`
+      : supabase
+        ? supabase.storage.from(SUPABASE_BUCKET).getPublicUrl(r.s3_key).data.publicUrl
+        : ''
+  }))
+);
+
+const delObj = async key => {
+  try {
+    if (String(key).startsWith('local:')) {
+      await fs.promises.unlink(localPath(key)).catch(() => {});
+    } else if (supabase) {
+      const { error } = await supabase.storage
+        .from(SUPABASE_BUCKET)
+        .remove([key]);
+
+      if (error) console.error('Supabase delete:', error.message);
+    }
+  } catch (e) {
+    console.error('Reel storage delete:', e.message);
+  }
+};
 
 const REELQ = `SELECT r.id, r.user_id, r.caption, r.created, r.s3_key, r.duration, r.shares, u.name,
   (u.photo IS NOT NULL) AS has_photo, u.photo_v, (r.user_id=$1) AS mine,
@@ -668,40 +706,237 @@ const REELQ = `SELECT r.id, r.user_id, r.caption, r.created, r.s3_key, r.duratio
   AND NOT EXISTS(SELECT 1 FROM blocks WHERE (by_id=$1 AND target=r.user_id) OR (by_id=r.user_id AND target=$1))
   AND NOT EXISTS(SELECT 1 FROM reel_reports x WHERE x.reel_id=r.id AND x.by_id=$1)`;
 const reelRow = (me, id) => q(REELQ + ' AND r.id=$2', [me, id]).then(r => r[0]);
-const withUrls = rows => Promise.all(rows.map(async ({ s3_key, ...r }) => ({ ...r, url: await getUrl(s3_key) })));
+
 
 app.get('/api/reels', auth, wrap(async (req, res) => {
   if (!REELS_ON) return res.json({ enabled: false, items: [] });
   res.json({ enabled: true, items: await withUrls(await q(REELQ + ' ORDER BY r.id DESC LIMIT 20', [req.user.id])) });
 }));
 
-app.post('/api/reels/upload-url', rateLimit({ windowMs: 60 * 60 * 1000, max: 10 }), auth, wrap(async (req, res) => {
-  if (!REELS_ON) return res.status(503).json({ error: 'Reels aren\u2019t set up yet.' });
-  const type = String(req.body.type || ''), size = +req.body.size, dur = +req.body.duration, ext = VIDEO_TYPES[type];
-  if (!ext) return res.status(400).json({ error: 'Use an MP4, MOV or WebM video.' });
-  if (!(size > 0) || size > MAX_REEL_BYTES) return res.status(400).json({ error: 'Videos can be up to 50 MB.' });
-  if (!(dur > 0) || dur > MAX_REEL_SECONDS + 1) return res.status(400).json({ error: `Reels can be up to ${MAX_REEL_SECONDS} seconds.` });
-  const key = `reels/${req.user.id}/${require('crypto').randomUUID()}.${ext}`;
-  const [r] = await q('INSERT INTO reels(user_id,caption,s3_key,mime,size,duration) VALUES($1,$2,$3,$4,$5,$6) RETURNING id',
-    [req.user.id, clean(req.body.caption, 300), key, type, Math.round(size), dur]);
-  res.json({ id: r.id, url: await putUrl(key, type) });
-}));
+
+app.post('/api/reels/upload-url',
+  rateLimit({ windowMs: 60 * 60 * 1000, max: 10 }),
+  auth,
+  wrap(async (req, res) => {
+    if (!supabase)
+      return res.status(503).json({ error: 'Video storage is not configured.' });
+
+    const type = String(req.body.type || '');
+    const size = +req.body.size;
+    const dur = +req.body.duration;
+    const ext = VIDEO_TYPES[type];
+
+    if (!ext)
+      return res.status(400).json({ error: 'Use an MP4, MOV or WebM video.' });
+
+    if (!(size > 0) || size > MAX_REEL_BYTES)
+      return res.status(400).json({ error: 'Videos can be up to 50 MB.' });
+
+    if (!(dur > 0) || dur > MAX_REEL_SECONDS + 1)
+      return res.status(400).json({ error: 'Reels can be up to 60 seconds.' });
+
+    const filename = require('crypto').randomUUID() + '.' + ext;
+    const key = `reels/${req.user.id}/${filename}`;
+
+    const [r] = await q(
+      `INSERT INTO reels(user_id,caption,s3_key,mime,size,duration)
+       VALUES($1,$2,$3,$4,$5,$6) RETURNING id`,
+      [req.user.id, clean(req.body.caption, 300), key, type, Math.round(size), dur]
+    );
+
+    res.json({
+      id: r.id,
+      url: `/api/reels/supabase-upload/${r.id}`
+    });
+  })
+);
+
+app.put('/api/reels/supabase-upload/:id',
+  auth,
+  express.raw({ type: Object.keys(VIDEO_TYPES), limit: MAX_REEL_BYTES }),
+  wrap(async (req, res) => {
+    if (!supabase)
+      return res.status(503).json({ error: 'Video storage is not configured.' });
+
+    const id = +req.params.id || 0;
+
+    const [r] = await q(
+      `SELECT * FROM reels
+       WHERE id=$1 AND user_id=$2 AND status='pending'`,
+      [id, req.user.id]
+    );
+
+    if (!r || String(r.s3_key).startsWith('local:'))
+      return res.sendStatus(404);
+
+    const file = req.body;
+    const type = req.get('Content-Type');
+
+    if (!Buffer.isBuffer(file) ||
+        type !== r.mime ||
+        file.length !== Number(r.size) ||
+        file.length > MAX_REEL_BYTES) {
+      return res.status(400).json({ error: 'Invalid video upload.' });
+    }
+
+    const { error } = await supabase.storage
+      .from(SUPABASE_BUCKET)
+      .upload(r.s3_key, file, {
+        contentType: r.mime,
+        cacheControl: '3600',
+        upsert: false
+      });
+
+    if (error) {
+      console.error('Supabase upload:', error.message);
+      return res.status(500).json({ error: 'Video upload failed.' });
+    }
+
+    res.json({ ok: true });
+  })
+);
+
+app.put('/api/reels/local-upload/:id',
+  auth,
+  express.raw({ type: Object.keys(VIDEO_TYPES), limit: MAX_REEL_BYTES }),
+  wrap(async (req, res) => {
+    const id = +req.params.id || 0;
+
+    const [r] = await q(
+      `SELECT * FROM reels
+       WHERE id=$1 AND user_id=$2 AND status='pending'`,
+      [id, req.user.id]
+    );
+
+    if (!r || !String(r.s3_key).startsWith('local:'))
+      return res.sendStatus(404);
+
+    const file = req.body;
+    const type = req.get('Content-Type');
+
+    if (!Buffer.isBuffer(file) || type !== r.mime ||
+        file.length !== Number(r.size) ||
+        file.length > MAX_REEL_BYTES) {
+      return res.status(400).json({ error: 'Invalid video upload.' });
+    }
+
+    await fs.promises.mkdir(REEL_DIR, { recursive: true });
+    await fs.promises.writeFile(localPath(r.s3_key), file);
+
+    res.json({ ok: true });
+  })
+);
 
 app.post('/api/reels/:id/complete', auth, wrap(async (req, res) => {
   const id = +req.params.id || 0;
-  const [r] = await q(`SELECT * FROM reels WHERE id=$1 AND user_id=$2 AND status='pending'`, [id, req.user.id]);
+
+  const [r] = await q(
+    `SELECT * FROM reels
+     WHERE id=$1 AND user_id=$2 AND status='pending'`,
+    [id, req.user.id]
+  );
+
   if (!r) return res.sendStatus(404);
+
   let ok = false;
+
+  
   try {
-    const h = await s3.send(new S3.HeadObjectCommand({ Bucket: BUCKET, Key: r.s3_key }));
-    ok = h.ContentLength > 0 && h.ContentLength <= MAX_REEL_BYTES && String(h.ContentType || '').startsWith('video/');
-  } catch {}
-  if (!ok) {
-    await q('DELETE FROM reels WHERE id=$1', [id]); delObj(r.s3_key);
-    return res.status(400).json({ error: 'The upload didn\u2019t go through, or the file is too large. Try again.' });
+    if (String(r.s3_key).startsWith('local:')) {
+      const stat = await fs.promises.stat(localPath(r.s3_key));
+
+      ok = stat.isFile() &&
+        stat.size > 0 &&
+        stat.size === Number(r.size) &&
+        stat.size <= MAX_REEL_BYTES &&
+        !!VIDEO_TYPES[r.mime];
+    } else if (supabase) {
+      const parts = r.s3_key.split('/');
+      const filename = parts.pop();
+      const folder = parts.join('/');
+
+      const { data, error } = await supabase.storage
+        .from(SUPABASE_BUCKET)
+        .list(folder, { search: filename });
+
+      if (!error) {
+        const file = data.find(x => x.name === filename);
+
+        ok = !!file &&
+          Number(file.metadata?.size) === Number(r.size) &&
+          file.metadata?.mimetype === r.mime &&
+          Number(file.metadata?.size) <= MAX_REEL_BYTES &&
+          !!VIDEO_TYPES[r.mime];
+      }
+    }
+  } catch (e) {
+    console.error('Reel verification:', e.message);
   }
+
+
+  if (!ok) {
+    await q('DELETE FROM reels WHERE id=$1', [id]);
+    delObj(r.s3_key);
+
+    return res.status(400).json({
+      error: 'The upload didn’t go through, or the file is too large. Try again.'
+    });
+  }
+
   await q(`UPDATE reels SET status='ready' WHERE id=$1`, [id]);
+
   res.json({ id });
+}));
+app.get('/api/reels/:id/video', auth, wrap(async (req, res) => {
+  const r = await reelRow(req.user.id, +req.params.id || 0);
+
+  if (!r || !String(r.s3_key).startsWith('local:'))
+    return res.sendStatus(404);
+
+  const file = localPath(r.s3_key);
+
+  let stat;
+
+  try {
+    stat = await fs.promises.stat(file);
+  } catch {
+    return res.sendStatus(404);
+  }
+
+  const size = stat.size;
+  const range = req.headers.range;
+
+  res.set({
+    'Content-Type': r.mime,
+    'Accept-Ranges': 'bytes',
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': 'private, max-age=3600'
+  });
+
+  if (range) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+
+    if (!match)
+      return res.status(416).set('Content-Range', `bytes */${size}`).end();
+
+    let start = match[1] ? Number(match[1]) : Math.max(0, size - Number(match[2]));
+    let end = match[2] && match[1] ? Number(match[2]) : size - 1;
+
+    if (start > end || start >= size)
+      return res.status(416).set('Content-Range', `bytes */${size}`).end();
+
+    end = Math.min(end, size - 1);
+
+    res.status(206).set({
+      'Content-Range': `bytes ${start}-${end}/${size}`,
+      'Content-Length': end - start + 1
+    });
+
+    return fs.createReadStream(file, { start, end }).pipe(res);
+  }
+
+  res.set('Content-Length', size);
+  fs.createReadStream(file).pipe(res);
 }));
 
 app.get('/api/reels/:id', auth, wrap(async (req, res) => {
