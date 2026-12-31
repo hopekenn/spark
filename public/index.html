@@ -119,7 +119,32 @@ async function discover(){
   <button class="ghost sm2" id="vp" type="button">View profile and follow</button>
   <div class="acts"><button class="ghost" id="no" aria-label="Pass">✕</button><button id="yes" aria-label="Like">♥</button></div>
   <p style="text-align:center"><button class="ghost" id="rp" style="padding:6px 14px;font-weight:500">Report</button></p></div>`;
-  const act=async like=>{const r=await api('swipe','POST',{to:u.id,like});queue.shift();if(r.match)alert(`It’s a match with ${u.name}! Say hi in Matches.`);discover()};
+  let acted = false;
+
+const act = like => {
+  if (acted) return;
+  acted = true;
+
+  $('#yes').disabled = true;
+  $('#no').disabled = true;
+
+  // Immediately move to the next profile
+  queue.shift();
+  discover();
+
+  // Save the swipe in the background
+  api('swipe', 'POST', { to: u.id, like })
+    .then(r => {
+      if (r.match) {
+        alert(`It's a match with ${u.name}! Say hi in Matches.`);
+      }
+    })
+    .catch(() => {
+      queue.unshift(u);
+      if (view === 'discover') discover();
+      alert('Could not save your swipe. Please try again.');
+    });
+};
   $('#no').onclick=()=>act(false);$('#yes').onclick=()=>act(true);$('#vp').onclick=()=>openProfile(u.id,()=>go('discover'));
   $('#rp').onclick=async()=>{const reason=prompt('What’s the problem?');if(reason===null)return;await api('block','POST',{target:u.id,reason});queue.shift();discover()};
 }

@@ -477,7 +477,7 @@ app.get('/api/groups/:id', auth, wrap(async (req, res) => {
   const members = await q(`SELECT u.id, u.name, m.role, (u.photo IS NOT NULL) AS has_photo, u.photo_v
     FROM group_members m JOIN users u ON u.id=m.user_id WHERE m.group_id=$1 ORDER BY m.role, u.name`, [gid]);
   res.json({ ...g, me_role: mem.role, members });
-}));
+}));app.get
 
 app.put('/api/groups/:id', auth, wrap(async (req, res) => {
   const gid = +req.params.id || 0, mem = await isMember(gid, req.user.id), name = clean(req.body.name, 40);
@@ -488,20 +488,72 @@ app.put('/api/groups/:id', auth, wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
+
 app.get('/api/groups/:id/messages', auth, wrap(async (req, res) => {
   const gid = +req.params.id || 0, me = req.user.id;
-  if (!(await isMember(gid, me))) return res.status(403).json({ error: 'Not a member.' });
-  const messages = (await q(`SELECT m.id, m.from_id, m.body, m.kind, m.created, u.name FROM group_messages m LEFT JOIN users u ON u.id=m.from_id
-    WHERE m.group_id=$1 AND (m.from_id IS NULL OR m.from_id=$2 OR NOT EXISTS(SELECT 1 FROM blocks WHERE (by_id=$2 AND target=m.from_id) OR (by_id=m.from_id AND target=$2)))
-    ORDER BY m.id DESC LIMIT 200`, [gid, me])).reverse();
-  await q(`UPDATE group_members SET last_read_id=(SELECT COALESCE(MAX(id),0) FROM group_messages WHERE group_id=$1) WHERE group_id=$1 AND user_id=$2`, [gid, me]);
-  const rd = await q(`UPDATE notifications SET is_read=true WHERE user_id=$1 AND type='group' AND post_id=$2 AND NOT is_read RETURNING id`, [me, gid]);
-  if (rd.length) push(me);
-  const now = Date.now(), typers = [];
-  for (const [k, v] of gtyping) {
-    if (now - v.t > 60000) { gtyping.delete(k); continue; }
-    if (k.startsWith(gid + ':') && k !== gid + ':' + me && now - v.t < 4000) typers.push(v.name);
+  const after = Math.max(0, parseInt(req.query.after, 10) || 0);
+
+  if (!(await isMember(gid, me)))
+    return res.status(403).json({ error: 'Not a member.' });
+
+  const filter = `m.group_id=$1 AND (
+    m.from_id IS NULL OR m.from_id=$2 OR NOT EXISTS(
+      SELECT 1 FROM blocks
+      WHERE (by_id=$2 AND target=m.from_id)
+         OR (by_id=m.from_id AND target=$2)
+    )
+  )`;
+
+  let messages;
+
+  if (after > 0) {
+    messages = await q(`
+      SELECT m.id, m.from_id, m.body, m.kind, m.created, u.name
+      FROM group_messages m
+      LEFT JOIN users u ON u.id=m.from_id
+      WHERE ${filter} AND m.id>$3
+      ORDER BY m.id ASC LIMIT 200
+    `, [gid, me, after]);
+  } else {
+    messages = (await q(`
+      SELECT m.id, m.from_id, m.body, m.kind, m.created, u.name
+      FROM group_messages m
+      LEFT JOIN users u ON u.id=m.from_id
+      WHERE ${filter}
+      ORDER BY m.id DESC LIMIT 200
+    `, [gid, me])).reverse();
   }
+
+  await q(`
+    UPDATE group_members
+    SET last_read_id=(
+      SELECT COALESCE(MAX(id),0)
+      FROM group_messages WHERE group_id=$1
+    )
+    WHERE group_id=$1 AND user_id=$2
+  `, [gid, me]);
+
+  const rd = await q(`
+    UPDATE notifications SET is_read=true
+    WHERE user_id=$1 AND type='group' AND post_id=$2
+    AND NOT is_read RETURNING id
+  `, [me, gid]);
+
+  if (rd.length) push(me);
+
+  const now = Date.now(), typers = [];
+
+  for (const [k, v] of gtyping) {
+    if (now - v.t > 60000) {
+      gtyping.delete(k);
+      continue;
+    }
+    if (k.startsWith(gid + ':') &&
+        k !== gid + ':' + me && now - v.t < 4000) {
+      typers.push(v.name);
+    }
+  }
+
   res.json({ messages, typing: typers });
 }));
 
