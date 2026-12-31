@@ -81,6 +81,24 @@ CREATE INDEX IF NOT EXISTS group_members_user ON group_members(user_id);
 CREATE TABLE IF NOT EXISTS group_messages(id SERIAL PRIMARY KEY, group_id INT NOT NULL REFERENCES group_chats(id) ON DELETE CASCADE, from_id INT,
   body TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'text', created TIMESTAMPTZ DEFAULT now());
 CREATE INDEX IF NOT EXISTS group_messages_group ON group_messages(group_id, id);
+-- Spark performance indexes
+CREATE INDEX IF NOT EXISTS messages_from_to_id
+  ON messages(from_id, to_id, id DESC);
+
+CREATE INDEX IF NOT EXISTS messages_to_from_id
+  ON messages(to_id, from_id, id DESC);
+
+CREATE INDEX IF NOT EXISTS comments_post_id_id
+  ON comments(post_id, id);
+
+CREATE INDEX IF NOT EXISTS posts_user_id_id
+  ON posts(user_id, id DESC);
+
+CREATE INDEX IF NOT EXISTS swipes_to_from
+  ON swipes(to_id, from_id);
+
+CREATE INDEX IF NOT EXISTS blocks_target_by
+  ON blocks(target, by_id);
 ALTER TABLE users ADD COLUMN IF NOT EXISTS pronouns TEXT NOT NULL DEFAULT '';
 ALTER TABLE users ADD COLUMN IF NOT EXISTS status_line TEXT NOT NULL DEFAULT '';
 ALTER TABLE users ADD COLUMN IF NOT EXISTS interests TEXT[] NOT NULL DEFAULT '{}';
