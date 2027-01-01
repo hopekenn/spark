@@ -554,7 +554,11 @@ app.get('/api/groups/:id/messages', auth, wrap(async (req, res) => {
     }
   }
 
-  res.json({ messages, typing: typers });
+  const [{ last_id }] = await q(
+    'SELECT COALESCE(MAX(id),0)::int AS last_id FROM group_messages WHERE group_id=$1',
+    [gid]
+  );
+  res.json({ messages, typing: typers, last_id });
 }));
 
 app.post('/api/groups/:id/typing', auth, wrap(async (req, res) => {

@@ -581,7 +581,10 @@ async function openGroup(id,back){
   try{g=await api('groups/'+id)}catch{v.innerHTML='<button class="ghost" id="bk" type="button">Back</button><div class="card"><h2>Group not found</h2><p class="muted">It may have been deleted, or you were removed.</p></div>';$('#bk').onclick=back;return}
   v.innerHTML=`<div class="row sp"><button class="ghost" id="bk" type="button">Back</button><div style="text-align:center"><b>${esc(g.name)}</b><br><small class="muted" id="gs">&nbsp;</small></div><button class="ghost sm2" id="gi" type="button">Info</button></div>
    <div class="card"><div class="msgs" id="ms"></div><div class="row"><input id="t" maxlength="1000" placeholder="Message the group"><button id="s">Send</button></div><p class="err" id="ce"></p></div>`;
-  let data={messages:[],typing:[]},lastT=0;
+   let data={messages:[],typing:[]},lastT=0,lastId=0,loading=false,firstLoad=true;
+
+
+
   const draw=()=>{const box=$('#ms');if(!box)return;const end=box.scrollTop+box.clientHeight>=box.scrollHeight-40;
     $('#gs').textContent=data.typing.length?(data.typing.length>2?'Several people are typing…':data.typing.join(' and ')+(data.typing.length>1?' are':' is')+' typing…'):g.members.length+' people';
     let prev=null;
@@ -590,8 +593,37 @@ async function openGroup(id,back){
       const mine=m.from_id==me.id,showName=!mine&&prev!==m.from_id;prev=m.from_id;
       return `<div class="mw ${mine?'me':''}">${showName?`<small class="muted">${esc(m.name)}</small>`:''}<div class="b ${mine?'me':''}">${esc(m.body)}</div></div>`}).join('');
     if(end)box.scrollTop=box.scrollHeight};
-  const load=async()=>{try{data=await api('groups/'+id+'/messages');draw()}catch(e){if(/Not a member/.test(e.message)){clearInterval(poll);back()}}};
-  await load();$('#ms').scrollTop=1e9;poll=setInterval(load,2000);
+    const load=async()=>{
+  if(loading)return;
+  loading=true;
+  try{
+    const fresh=await api('groups/'+id+'/messages'+(firstLoad?'':'?after='+lastId));
+
+    if(firstLoad){
+      data.messages=fresh.messages;
+      firstLoad=false;
+    }else{
+      data.messages.push(...fresh.messages);
+    }
+
+    if(fresh.last_id!==undefined)lastId=fresh.last_id;
+    else if(data.messages.length)lastId=data.messages[data.messages.length-1].id;
+
+    data.typing=fresh.typing;
+    draw();
+  }catch(e){
+    if(/Not a member/.test(e.message)){
+      clearInterval(poll);
+      back();
+    }
+  }finally{
+    loading=false;
+  }
+};
+await load();
+$('#ms').scrollTop=1e9;
+poll=setInterval(load,1000);
+
   const send=async()=>{const t=$('#t').value.trim();if(!t)return;$('#t').value='';
     try{await api('groups/'+id+'/messages','POST',{body:t});load()}catch(e){$('#ce').textContent=e.message}};
   $('#s').onclick=send;$('#t').onkeydown=e=>{if(e.key==='Enter')send()};
